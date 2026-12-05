@@ -32,7 +32,12 @@ type Order struct {
 	Items     string  `json:"items" gorm:"type:text"`
 	Total     float64 `json:"total"`
 	Status    string  `json:"status"`
-	CreatedAt int64   `json:"created_at" gorm:"autoCreateTime"`
+	// IdempotencyKey is optional; when set it is unique so a retried order
+	// creation (e.g. the iOS waiter POS offline queue retrying after a
+	// network loss) cannot create a second order. NULL keys are not unique
+	// (SQLite/Postgres). Same pattern as Payment.IdempotencyKey.
+	IdempotencyKey *string `json:"-" gorm:"uniqueIndex"`
+	CreatedAt      int64   `json:"created_at" gorm:"autoCreateTime"`
 }
 
 // Payment represents a payment attempt for an order.
