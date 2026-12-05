@@ -2,10 +2,12 @@
 
 ## Outer-loop follow-up (read first for next work)
 
-Handoff plan: [`agent_docs/FOLLOWUP_PLAN.md`](agent_docs/FOLLOWUP_PLAN.md)  
+Onboarding: [`agent_docs/ONBOARDING.md`](agent_docs/ONBOARDING.md) — read this first.  
+Project state: [`agent_docs/PROJECT_STATE.md`](agent_docs/PROJECT_STATE.md).  
+Handoff plan: [`agent_docs/FOLLOWUP_PLAN.md`](agent_docs/FOLLOWUP_PLAN.md).  
 Git tag: **`followup/2026-09-20`**
 
-Menu write path and split-pay fixes are on `main` (#43/#44). **In progress:** Openpay → Stripe on `feat/stripe-payment-element` ([`agent_docs/STRIPE_MIGRATION.md`](agent_docs/STRIPE_MIGRATION.md); Openpay parked). Ops secrets: [`agent_docs/SECRET_ROTATION.md`](agent_docs/SECRET_ROTATION.md). TanStack Start is later.
+Menu write path and split-pay fixes are on `main` (#43/#44). **Stripe migration is DONE and merged** (#48 Openpay→Stripe PaymentIntents + Payment Element, #49 $10 MXN min — merged 2026-10-21; Openpay code removed; do not revive Openpay). Remaining Stripe work is ops: MX KYC, live keys, webhook config. Ops secrets: [`agent_docs/SECRET_ROTATION.md`](agent_docs/SECRET_ROTATION.md). iOS waiter-POS app: [`agent_docs/IOS_APP_PLAN.md`](agent_docs/IOS_APP_PLAN.md) — phases 1–2 landed; order loop is next. TanStack Start is later.
 
 ---
 

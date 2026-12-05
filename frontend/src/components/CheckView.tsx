@@ -6,7 +6,8 @@ import CollaborativeUsers from './UserProfile';
 import OrderItemsList from './OrderItemsList';
 import ModalSheet from './ModalSheet';
 import { api } from '../config/environment';
-import { createPaymentIntent } from '../services/api';
+import { cancelPaymentIntent, createPaymentIntent } from '../services/api';
+import { orderItemsTotal } from '../utils/tablePayState';
 import type { PreparePaymentResult } from './ModalSheet';
 
 interface RouteParams {
@@ -55,7 +56,8 @@ const CheckView: React.FC = () => {
   const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
   const [paidItemIds, setPaidItemIds] = useState<Set<string>>(new Set());
   const [paymentProcessing, setPaymentProcessing] = useState<boolean>(false);
-  const pendingPayRef = useRef<{ itemIds: string[]; myTotal: number } | null>(null);
+  const pendingPayRef = useRef<{ itemIds: string[]; myTotal: number; paymentId?: string } | null>(null);
+  const payAttemptRef = useRef<{ signature: string; key: string } | null>(null);
 
   // Initialize WebSocket connection for this QR session
   const { isConnected,
@@ -221,7 +223,16 @@ const CheckView: React.FC = () => {
   //   setShowPaymentModal(true);
   // };
 
-  const handleCancelPayment = () => { }
+  const handleCancelPayment = () => {
+    const paymentId = pendingPayRef.current?.paymentId;
+    pendingPayRef.current = null;
+    payAttemptRef.current = null;
+    if (paymentId) {
+      void cancelPaymentIntent(paymentId).catch((err) => {
+        Sentry.captureException(err);
+      });
+    }
+  };
 
   const claimedItemIds = (): string[] => {
     const ids = new Set<string>();
@@ -260,16 +271,24 @@ const CheckView: React.FC = () => {
 
     setPaymentProcessing(true);
     const myTotal = calculateMyTotal();
+    const signature = [...itemIds].sort().join(',');
+    if (payAttemptRef.current?.signature !== signature) {
+      payAttemptRef.current = { signature, key: crypto.randomUUID() };
+    }
+    const idempotencyKey = payAttemptRef.current.key;
 
     try {
       const intent = await createPaymentIntent({
         order_id: qrSession!.order!.id,
         item_ids: itemIds,
+        idempotency_key: idempotencyKey,
       });
 
-      if (intent.mock) {
+      if (intent.mock || intent.status === 'completed') {
         applyPaidItemsLocally(itemIds, myTotal);
         await fetchQRSession(true);
+        payAttemptRef.current = null;
+        pendingPayRef.current = null;
         alert('¡Pago de prueba confirmado! Gracias por tu pago.');
         return { mock: true };
       }
@@ -278,10 +297,11 @@ const CheckView: React.FC = () => {
         throw new Error('Stripe no devolvió client_secret');
       }
 
-      pendingPayRef.current = { itemIds, myTotal };
-      return { mock: false, clientSecret: intent.client_secret };
+      pendingPayRef.current = { itemIds, myTotal, paymentId: intent.payment_id };
+      return { mock: false, clientSecret: intent.client_secret, paymentId: intent.payment_id };
     } catch (error) {
       console.error('Payment intent error:', error);
+      Sentry.captureException(error);
       throw error;
     } finally {
       setPaymentProcessing(false);
@@ -294,6 +314,7 @@ const CheckView: React.FC = () => {
     const myTotal = pending?.myTotal ?? calculateMyTotal();
     applyPaidItemsLocally(itemIds, myTotal);
     pendingPayRef.current = null;
+    payAttemptRef.current = null;
     await fetchQRSession(true);
     alert('¡Pago confirmado! Gracias por tu pago.');
   };
@@ -343,7 +364,7 @@ const CheckView: React.FC = () => {
           {qrSession && qrSession.order && (
             <div className="flex justify-between items-center text-lg font-bold text-gray-800">
               <span>Total de la cuenta:</span>
-              <span>{formatPrice(qrSession.order.total)}</span>
+              <span>{formatPrice(orderItemsTotal(qrSession.order.items))}</span>
             </div>
           )}
 

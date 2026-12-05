@@ -113,6 +113,14 @@ func (app *App) webSocketHandler(c *gin.Context) {
 		return
 	}
 
+	var existingSession QRSession
+	if err := app.DB.First(&existingSession, "id = ?", initMsg.QRSession).Error; err != nil {
+		log.Printf("Rejecting join for unknown QR session %s", initMsg.QRSession)
+		_ = conn.WriteJSON(Message{Type: "join_error", Content: "QR session not found"})
+		conn.Close()
+		return
+	}
+
 	// Generate user ID - use device fingerprint if provided, otherwise fall back to random
 	var userID string
 	if initMsg.DeviceFingerprint != "" {
@@ -189,11 +197,12 @@ func (c *Client) readPump() {
 				continue
 			}
 
-			// Send pong directly to this client only
+			// Send pong directly to this client only. Hub.Run is the only
+			// goroutine that closes send; a full buffer just drops the client.
 			select {
 			case c.send <- pongBytes:
 			default:
-				close(c.send)
+				log.Printf("pong dropped for user %s; disconnecting", c.user.ID)
 				return
 			}
 		case "item_selection":
@@ -221,7 +230,7 @@ func (c *Client) readPump() {
 					if owner, ok := existing[incomingMsg.ItemID]; ok && owner != c.user.ID {
 						// Allow takeover only when the current claimer is not live in this session
 						// (e.g. tab closed → new fingerprint). Online claimers keep ownership.
-						if c.hub.isUserConnectedInSession(c.user.QRSession, owner) {
+						if c.hub.userConnected(c.user.QRSession, owner) {
 							log.Printf("Rejecting claim of item %s by %s: already held by connected user %s",
 								incomingMsg.ItemID, c.user.ID, owner)
 							continue
@@ -253,7 +262,7 @@ func (c *Client) readPump() {
 			}
 
 			// Broadcast to all other clients in the same session (live WS still works)
-			c.hub.broadcastToSession(c.user.QRSession, messageWithUserID, c)
+			c.hub.enqueueSessionBroadcast(c.user.QRSession, messageWithUserID, c)
 		case "payment_confirmed":
 			// Handle payment confirmation
 			log.Printf("User %s confirmed payment of $%.2f in session %s",
@@ -272,10 +281,10 @@ func (c *Client) readPump() {
 			}
 
 			// Broadcast to all clients in the same session (including sender for consistency)
-			c.hub.broadcastToSession(c.user.QRSession, messageWithUserID, nil)
+			c.hub.enqueueSessionBroadcast(c.user.QRSession, messageWithUserID, nil)
 		default:
 			// For other messages, broadcast to all clients in the same session
-			c.hub.broadcastToSession(c.user.QRSession, messageBytes, c)
+			c.hub.enqueueSessionBroadcast(c.user.QRSession, messageBytes, c)
 		}
 	}
 }

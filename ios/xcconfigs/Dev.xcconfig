@@ -1,0 +1,9 @@
+// Dev flavor: runs against the local backend (docker-compose / munchctl).
+#include "Base.xcconfig"
+
+PRODUCT_BUNDLE_IDENTIFIER = com.munch.pos.dev
+// API endpoint split into parts because "//" would start a comment in
+// xcconfig files. AppConfig composes the URL from these.
+MUNCH_API_SCHEME = http
+MUNCH_API_HOST = localhost
+MUNCH_API_PORT = 8080

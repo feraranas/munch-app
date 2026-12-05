@@ -6,7 +6,7 @@ import { config } from '../config/environment';
 
 export type PreparePaymentResult =
   | { mock: true }
-  | { mock: false; clientSecret: string };
+  | { mock: false; clientSecret: string; paymentId: string };
 
 interface ModalSheetProps {
   myTotal: number;
@@ -60,6 +60,7 @@ function ModalSheet({
     : undefined;
 
   const onClickCloseModalCTA = () => {
+    onCancelPayment?.();
     setOpen(false);
     setClientSecret(null);
     setMockMode(false);
@@ -220,10 +221,7 @@ function ModalSheet({
                 mockMode={mockMode}
                 onConfirmMock={handleMockConfirm}
                 onPaymentSuccess={handleStripeSuccess}
-                onCancel={() => {
-                  onCancelPayment?.();
-                  onClickCloseModalCTA();
-                }}
+                onCancel={onClickCloseModalCTA}
               />
             )}
           </Sheet.Content>

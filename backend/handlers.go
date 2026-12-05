@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/skip2/go-qrcode"
+	"gorm.io/gorm"
 )
 
 type QRCreateRequest struct {
@@ -48,6 +49,56 @@ type OrderItem struct {
 	Price    float64   `json:"price"`
 	Qty      int       `json:"qty"`
 	Toppings []Topping `json:"toppings,omitempty"`
+}
+
+var (
+	errMissingLineID = errors.New("missing line id")
+	errNoValidItems  = errors.New("no valid items")
+)
+
+// buildPricedOrderItems prices each selected line from the menu catalog.
+// Topping prices come from the catalog, never from the request body.
+// The total multiplies by quantity and is rounded to centavos so the stored
+// bill matches the integer amount a later payment will charge.
+func buildPricedOrderItems(db *gorm.DB, selected []SelectedItem) ([]OrderItem, float64, error) {
+	var orderItems []OrderItem
+	var total float64
+	for _, selectedItem := range selected {
+		if selectedItem.Qty <= 0 {
+			continue
+		}
+		if selectedItem.MenuID == "" {
+			return nil, 0, errMissingLineID
+		}
+		menuItem, err := getMenuItemByID(db, selectedItem.ID)
+		if err != nil {
+			continue
+		}
+		toppings := catalogToppings(menuItem, selectedItem.Toppings)
+		unit := lineItemUnitPrice(menuItem, toppings)
+		orderItems = append(orderItems, OrderItem{
+			ID:       menuItem.ID,
+			MenuID:   selectedItem.MenuID,
+			Name:     menuItem.Name,
+			Price:    menuItem.Price,
+			Qty:      selectedItem.Qty,
+			Toppings: toppings,
+		})
+		total += unit * float64(selectedItem.Qty)
+	}
+	if len(orderItems) == 0 {
+		return nil, 0, errNoValidItems
+	}
+	total = float64(pesosToCentavos(total)) / 100
+	return orderItems, total, nil
+}
+
+func lineTotalPesos(item OrderItem) float64 {
+	qty := item.Qty
+	if qty <= 0 {
+		qty = 1
+	}
+	return lineItemUnitPrice(&MenuItem{Price: item.Price}, item.Toppings) * float64(qty)
 }
 
 func (app *App) createQRSession(c *gin.Context) {
@@ -413,38 +464,57 @@ func (app *App) updateOrder(c *gin.Context) {
 		return
 	}
 
-	// Process selected items into order items (prices from menu_items store)
-	var orderItems []OrderItem
-	var total float64
-
-	for _, selectedItem := range req.SelectedItems {
-		if selectedItem.Qty <= 0 {
-			continue // Skip items with zero or negative quantity
-		}
-
-		menuItem, err := getMenuItemByID(app.DB, selectedItem.ID)
-		if err != nil {
-			continue // Unknown menu id — same as previous slice miss
-		}
-
-		itemPrice := lineItemUnitPrice(menuItem, selectedItem.Toppings)
-
-		orderItem := OrderItem{
-			ID:       menuItem.ID,
-			MenuID:   selectedItem.MenuID,
-			Name:     menuItem.Name,
-			Price:    menuItem.Price,
-			Qty:      selectedItem.Qty,
-			Toppings: selectedItem.Toppings,
-		}
-		orderItems = append(orderItems, orderItem)
-		total += itemPrice
+	orderItems, _, err := buildPricedOrderItems(app.DB, req.SelectedItems)
+	if errors.Is(err, errMissingLineID) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid item: missing unique identifier"})
+		return
 	}
-
-	if len(orderItems) == 0 {
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "No valid items selected"})
 		return
 	}
+
+	// Paid or in-flight lines stay as stored. Staff can add lines, but cannot
+	// delete or reprice a line that already has a payment.
+	activeIDs, err := activePaymentItemIDs(app.DB, existingOrder.ID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al verificar pagos."})
+		return
+	}
+	activeSet := make(map[string]struct{}, len(activeIDs))
+	for _, id := range activeIDs {
+		activeSet[id] = struct{}{}
+	}
+	incoming := make(map[string]struct{}, len(orderItems))
+	for _, item := range orderItems {
+		incoming[item.MenuID] = struct{}{}
+	}
+	for id := range activeSet {
+		if _, ok := incoming[id]; !ok {
+			c.JSON(http.StatusConflict, gin.H{"error": "No se puede quitar un item que ya está pagado o en proceso de pago."})
+			return
+		}
+	}
+	var existingItems []OrderItem
+	if err := json.Unmarshal([]byte(existingOrder.Items), &existingItems); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al leer la orden."})
+		return
+	}
+	existingByID := make(map[string]OrderItem, len(existingItems))
+	for _, item := range existingItems {
+		existingByID[item.MenuID] = item
+	}
+	var total float64
+	for i, item := range orderItems {
+		if _, locked := activeSet[item.MenuID]; locked {
+			if prev, ok := existingByID[item.MenuID]; ok {
+				orderItems[i] = prev
+				item = prev
+			}
+		}
+		total += lineTotalPesos(item)
+	}
+	total = float64(pesosToCentavos(total)) / 100
 
 	// Update the existing order
 	itemsJSON, err := json.Marshal(orderItems)
@@ -497,43 +567,13 @@ func (app *App) POSOrder(c *gin.Context) {
 		return
 	}
 
-	// Convert selected menu items to order items (prices from menu_items store)
-	var orderItems []OrderItem
-	var total float64
-
-	for _, selectedItem := range req.SelectedItems {
-		if selectedItem.Qty <= 0 {
-			continue // Skip items with invalid quantity
-		}
-
-		menuItem, err := getMenuItemByID(app.DB, selectedItem.ID)
-		if err != nil {
-			continue // Unknown menu id — same as previous slice miss
-		}
-
-		// Validate MenuID exists - critical for data integrity
-		if selectedItem.MenuID == "" {
-			log.Printf("POSOrder: selected item missing MenuID (id=%s qty=%d)", selectedItem.ID, selectedItem.Qty)
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid item: missing unique identifier"})
-			return
-		}
-
-		itemPrice := lineItemUnitPrice(menuItem, selectedItem.Toppings)
-
-		orderItem := OrderItem{
-			ID:       menuItem.ID,
-			MenuID:   selectedItem.MenuID,
-			Name:     menuItem.Name,
-			Price:    menuItem.Price,
-			Qty:      selectedItem.Qty,
-			Toppings: selectedItem.Toppings,
-		}
-		orderItems = append(orderItems, orderItem)
-		total += itemPrice * float64(selectedItem.Qty)
+	orderItems, total, err := buildPricedOrderItems(app.DB, req.SelectedItems)
+	if errors.Is(err, errMissingLineID) {
+		log.Printf("POSOrder: selected item missing MenuID")
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid item: missing unique identifier"})
+		return
 	}
-
-	// If no items selected, return error
-	if len(orderItems) == 0 {
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "No menu items selected"})
 		return
 	}
