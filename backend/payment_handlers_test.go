@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,7 +30,7 @@ func setupPaymentHTTPApp(t *testing.T) *App {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&Order{}, &Payment{}); err != nil {
+	if err := db.AutoMigrate(&Order{}, &Payment{}, &PaymentItemReservation{}); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 
@@ -282,7 +283,6 @@ func TestCompletePaymentFromItemsHelper(t *testing.T) {
 	_ = stripe.APIVersion
 }
 
-
 func TestPaymentIntentRejectsAmountBelowMinimum(t *testing.T) {
 	app := setupPaymentHTTPApp(t)
 
@@ -412,5 +412,161 @@ func TestMapStripePaymentIntentError(t *testing.T) {
 	}
 	if _, ok := body["code"]; ok {
 		t.Fatalf("generic 502 must not leak code: %v", body)
+	}
+}
+
+func TestAmountForMenuIDsAppliesQuantity(t *testing.T) {
+	items := []OrderItem{
+		{MenuID: "line-1", Price: 12.99, Qty: 2},
+		{MenuID: "line-2", Price: 10, Qty: 1},
+	}
+	got, err := amountForMenuIDs(items, []string{"line-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pesosToCentavos(got) != 2598 {
+		t.Fatalf("centavos=%d, want 2598 (12.99 * 2)", pesosToCentavos(got))
+	}
+}
+
+func TestIdempotencyKeyReplaysOnePayment(t *testing.T) {
+	app := setupPaymentHTTPApp(t)
+	order := Order{
+		ID:     uuid.New().String(),
+		Items:  `[{"id":"tacos","menuId":"line-1","name":"Tacos","price":10.00,"qty":1}]`,
+		Total:  10,
+		Status: "open",
+	}
+	if err := app.DB.Create(&order).Error; err != nil {
+		t.Fatal(err)
+	}
+	body := map[string]any{
+		"order_id":        order.ID,
+		"item_ids":        []string{"line-1"},
+		"idempotency_key": "attempt-1",
+	}
+	first := doJSON(t, app, http.MethodPost, "/api/payments/intents", "", body)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first status=%d body=%s", first.Code, first.Body.String())
+	}
+	second := doJSON(t, app, http.MethodPost, "/api/payments/intents", "", body)
+	if second.Code != http.StatusOK {
+		t.Fatalf("replay status=%d body=%s", second.Code, second.Body.String())
+	}
+	var a, b PaymentIntentCreateResponse
+	if err := json.Unmarshal(first.Body.Bytes(), &a); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(second.Body.Bytes(), &b); err != nil {
+		t.Fatal(err)
+	}
+	if a.PaymentID == "" || a.PaymentID != b.PaymentID {
+		t.Fatalf("payment ids %q vs %q", a.PaymentID, b.PaymentID)
+	}
+	if !b.Mock {
+		t.Fatalf("replay response=%+v, want mock completion", b)
+	}
+	var count int64
+	if err := app.DB.Model(&Payment{}).Where("order_id = ?", order.ID).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("payments=%d, want 1", count)
+	}
+}
+
+func TestConcurrentSameIdempotencyKeyOneRow(t *testing.T) {
+	app := setupPaymentHTTPApp(t)
+	sqlDB, err := app.DB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+
+	order := Order{
+		ID:     uuid.New().String(),
+		Items:  `[{"id":"tacos","menuId":"line-1","name":"Tacos","price":10.00,"qty":1}]`,
+		Total:  10,
+		Status: "open",
+	}
+	if err := app.DB.Create(&order).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 6
+	codes := make([]int, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			payload, err := json.Marshal(map[string]any{
+				"order_id":        order.ID,
+				"item_ids":        []string{"line-1"},
+				"idempotency_key": "race-key",
+			})
+			if err != nil {
+				codes[i] = -1
+				return
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/payments/intents", bytes.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			app.Router.ServeHTTP(w, req)
+			codes[i] = w.Code
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Fatalf("request %d status=%d, want 200", i, code)
+		}
+	}
+	var count int64
+	if err := app.DB.Model(&Payment{}).Where("order_id = ?", order.ID).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("payments=%d, want 1", count)
+	}
+}
+
+func TestPendingReservationBlocksSecondChargeUntilCancel(t *testing.T) {
+	app := setupPaymentHTTPApp(t)
+	order := Order{
+		ID:     uuid.New().String(),
+		Items:  `[{"id":"tacos","menuId":"line-1","name":"Tacos","price":10.00,"qty":1}]`,
+		Total:  10,
+		Status: "open",
+	}
+	if err := app.DB.Create(&order).Error; err != nil {
+		t.Fatal(err)
+	}
+	payment, created, beginErr := app.beginPayment(order.ID, []string{"line-1"}, 10, 1000, "hold-1")
+	if beginErr != nil || !created {
+		t.Fatalf("begin created=%v err=%v", created, beginErr)
+	}
+	blocked := doJSON(t, app, http.MethodPost, "/api/payments/intents", "", map[string]any{
+		"order_id":        order.ID,
+		"item_ids":        []string{"line-1"},
+		"idempotency_key": "hold-2",
+	})
+	if blocked.Code != http.StatusConflict {
+		t.Fatalf("overlap status=%d body=%s", blocked.Code, blocked.Body.String())
+	}
+	cancelled := doJSON(t, app, http.MethodPost, "/api/payments/intents/"+payment.ID+"/cancel", "", map[string]any{})
+	if cancelled.Code != http.StatusOK {
+		t.Fatalf("cancel status=%d body=%s", cancelled.Code, cancelled.Body.String())
+	}
+	again := doJSON(t, app, http.MethodPost, "/api/payments/intents", "", map[string]any{
+		"order_id":        order.ID,
+		"item_ids":        []string{"line-1"},
+		"idempotency_key": "hold-3",
+	})
+	if again.Code != http.StatusOK {
+		t.Fatalf("after cancel status=%d body=%s", again.Code, again.Body.String())
 	}
 }

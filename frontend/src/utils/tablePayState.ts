@@ -27,6 +27,15 @@ export function paidItemCount(session: Pick<QRSession, 'paid_item_ids' | 'order'
   return (session.order?.items || []).filter((item) => paid.has(item.menuId)).length;
 }
 
+export function orderItemsTotal(
+  items: Array<{ price: number; qty?: number; toppings?: Array<{ price: number }> }> | undefined
+): number {
+  return (items || []).reduce((sum, item) => {
+    const toppings = item.toppings?.reduce((total, topping) => total + topping.price, 0) || 0;
+    return sum + (item.price + toppings) * (item.qty || 1);
+  }, 0);
+}
+
 export function remainingTotal(session: Pick<QRSession, 'paid_item_ids' | 'order'>): number {
   const paid = new Set(session.paid_item_ids || []);
   return (session.order?.items || []).reduce((sum, item) => {

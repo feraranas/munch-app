@@ -275,6 +275,35 @@ func archiveMenuItem(db *gorm.DB, id string) error {
 	return nil
 }
 
+// catalogToppings keeps only toppings that exist on the menu item and replaces
+// any client-supplied price with the catalog price. Unknown names are dropped.
+func catalogToppings(menuItem *MenuItem, requested []Topping) []Topping {
+	if menuItem == nil || len(requested) == 0 || len(menuItem.Toppings) == 0 {
+		return nil
+	}
+	byName := make(map[string]Topping, len(menuItem.Toppings))
+	for _, topping := range menuItem.Toppings {
+		byName[topping.Name] = topping
+	}
+	out := make([]Topping, 0, len(requested))
+	seen := make(map[string]struct{}, len(requested))
+	for _, topping := range requested {
+		catalog, ok := byName[topping.Name]
+		if !ok {
+			continue
+		}
+		if _, dup := seen[catalog.Name]; dup {
+			continue
+		}
+		seen[catalog.Name] = struct{}{}
+		out = append(out, Topping{Name: catalog.Name, Price: catalog.Price})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // lineItemUnitPrice is base menu price plus selected topping prices (one unit).
 func lineItemUnitPrice(menuItem *MenuItem, toppings []Topping) float64 {
 	price := menuItem.Price

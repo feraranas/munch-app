@@ -5,6 +5,21 @@ import (
 	"log"
 )
 
+// sessionBroadcast is a per-session fanout. Only Hub.Run handles it, so
+// client goroutines never touch the session maps.
+type sessionBroadcast struct {
+	qrSession string
+	payload   []byte
+	exclude   *Client
+}
+
+// connectedQuery asks Hub.Run whether a user currently has a live client.
+type connectedQuery struct {
+	qrSession string
+	userID    string
+	result    chan bool
+}
+
 // Hub maintains the set of active clients and broadcasts messages to the
 // clients.
 type Hub struct {
@@ -25,16 +40,28 @@ type Hub struct {
 
 	// Unregister requests from clients.
 	unregister chan *Client
+
+	// Per-session fanout. Client goroutines send here; Hub.Run applies it.
+	sessionBroadcast chan sessionBroadcast
+
+	// Connection lookups from client goroutines.
+	connectedQuery chan connectedQuery
+
+	// Closed to stop Run (tests). Nil-safe: never closed in production.
+	done chan struct{}
 }
 
 func NewHub(claims *ClaimStore) *Hub {
 	return &Hub{
-		broadcast:  make(chan []byte),
-		register:   make(chan *Client),
-		unregister: make(chan *Client),
-		clients:    make(map[*Client]bool),
-		sessions:   make(map[string]map[*Client]bool),
-		claims:     claims,
+		broadcast:        make(chan []byte),
+		register:         make(chan *Client),
+		unregister:       make(chan *Client),
+		sessionBroadcast: make(chan sessionBroadcast),
+		connectedQuery:   make(chan connectedQuery),
+		done:             make(chan struct{}),
+		clients:          make(map[*Client]bool),
+		sessions:         make(map[string]map[*Client]bool),
+		claims:           claims,
 	}
 }
 
@@ -94,7 +121,42 @@ func (h *Hub) Run() {
 					h.removeClientFromSession(client)
 				}
 			}
+
+		case msg := <-h.sessionBroadcast:
+			h.broadcastToSession(msg.qrSession, msg.payload, msg.exclude)
+
+		case query := <-h.connectedQuery:
+			connected := h.isUserConnectedInSession(query.qrSession, query.userID)
+			query.result <- connected
+
+		case <-h.done:
+			return
 		}
+	}
+}
+
+// enqueueSessionBroadcast hands a per-session send to Hub.Run.
+func (h *Hub) enqueueSessionBroadcast(qrSession string, payload []byte, exclude *Client) {
+	select {
+	case h.sessionBroadcast <- sessionBroadcast{qrSession: qrSession, payload: payload, exclude: exclude}:
+	case <-h.done:
+	}
+}
+
+// userConnected reports whether userID has a live client in qrSession.
+// The lookup runs on Hub.Run so callers do not read the session map.
+func (h *Hub) userConnected(qrSession, userID string) bool {
+	result := make(chan bool, 1)
+	select {
+	case h.connectedQuery <- connectedQuery{qrSession: qrSession, userID: userID, result: result}:
+	case <-h.done:
+		return false
+	}
+	select {
+	case connected := <-result:
+		return connected
+	case <-h.done:
+		return false
 	}
 }
 

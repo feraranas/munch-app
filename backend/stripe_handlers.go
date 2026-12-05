@@ -55,8 +55,9 @@ func mapStripePaymentIntentError(err error, amountCentavos int64) (int, gin.H) {
 
 // PaymentIntentCreateRequest is the diner request to start a split payment.
 type PaymentIntentCreateRequest struct {
-	OrderID string   `json:"order_id" binding:"required"`
-	ItemIDs []string `json:"item_ids"`
+	OrderID        string   `json:"order_id" binding:"required"`
+	ItemIDs        []string `json:"item_ids"`
+	IdempotencyKey string   `json:"idempotency_key"`
 }
 
 // PaymentIntentCreateResponse is returned to the frontend for Payment Element
@@ -66,6 +67,7 @@ type PaymentIntentCreateResponse struct {
 	PaymentID    string `json:"payment_id"`
 	Amount       int64  `json:"amount"` // centavos MXN
 	Currency     string `json:"currency"`
+	Status       string `json:"status,omitempty"`
 	Mock         bool   `json:"mock,omitempty"`
 	Message      string `json:"message,omitempty"`
 }
@@ -105,16 +107,6 @@ func (app *App) createPaymentIntent(c *gin.Context) {
 		return
 	}
 
-	alreadyPaid, err := completedPaidItemIDs(app.DB, req.OrderID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al verificar pagos."})
-		return
-	}
-	if containsAny(alreadyPaid, itemIDs) {
-		c.JSON(http.StatusConflict, gin.H{"error": "Uno o más items ya fueron pagados."})
-		return
-	}
-
 	amountPesos, err := amountForMenuIDs(items, itemIDs)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Item no encontrado en la orden."})
@@ -135,23 +127,28 @@ func (app *App) createPaymentIntent(c *gin.Context) {
 		Int64("amount_centavos", amountCentavos).
 		Msg("Creating payment intent")
 
-	payment := Payment{
-		ID:      uuid.New().String(),
-		OrderID: req.OrderID,
-		Amount:  amountPesos,
-		ItemIDs: itemIDs,
-		Status:  "pending",
+	payment, created, beginErr := app.beginPayment(req.OrderID, itemIDs, amountPesos, amountCentavos, strings.TrimSpace(req.IdempotencyKey))
+	if beginErr != nil {
+		c.JSON(beginErr.status, beginErr.body)
+		return
 	}
-	if err := app.DB.Create(&payment).Error; err != nil {
-		app.Logger.Error().Err(err).Msg("Failed to create payment record")
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al registrar el pago."})
+	// Replay a finished attempt, or a live intent that already has a client secret.
+	// A pending mock row (concurrent retry) falls through and completes once.
+	if !created && (payment.Status == "completed" || payment.ClientSecret != "") {
+		c.JSON(http.StatusOK, paymentIntentResponse(payment))
+		return
+	}
+
+	alreadyPaid, err := completedPaidItemIDs(app.DB, req.OrderID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al verificar pagos."})
 		return
 	}
 
 	// Dev/mock: no Stripe secret → complete immediately (same UX as old Openpay unset).
 	if app.Config.StripeSecretKey == "" {
 		txID := "mock_" + uuid.New().String()
-		if err := app.completePaymentFromItems(&payment, &order, items, alreadyPaid, txID, ""); err != nil {
+		if err := app.completePaymentFromItems(payment, &order, items, alreadyPaid, txID, ""); err != nil {
 			app.Logger.Error().Err(err).Msg("Failed to complete mock payment")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al completar el pago de prueba."})
 			return
@@ -163,13 +160,7 @@ func (app *App) createPaymentIntent(c *gin.Context) {
 			Float64("amount", amountPesos).
 			Int("items", len(itemIDs)).
 			Msg("STRIPE_SECRET_KEY unset; completing mock payment")
-		c.JSON(http.StatusOK, PaymentIntentCreateResponse{
-			PaymentID: payment.ID,
-			Amount:    amountCentavos,
-			Currency:  "mxn",
-			Mock:      true,
-			Message:   "Pago de prueba (Stripe no configurado)",
-		})
+		c.JSON(http.StatusOK, paymentIntentResponse(payment))
 		return
 	}
 
@@ -187,32 +178,89 @@ func (app *App) createPaymentIntent(c *gin.Context) {
 			"item_ids":   itemMeta,
 		},
 	}
+	// Keyed by our payment row, not the client key: a failed attempt clears the
+	// client key so the diner can retry, and Stripe must not replay that failure.
+	params.SetIdempotencyKey(payment.ID)
 
 	pi, err := sc.V1PaymentIntents.Create(context.Background(), params)
 	if err != nil {
 		app.Logger.Error().Err(err).Str("order_id", req.OrderID).Msg("Stripe PaymentIntent create failed")
-		_ = app.markPaymentFailed(&payment, err.Error(), "")
+		_ = app.markPaymentFailed(payment, err.Error(), "")
 		status, body := mapStripePaymentIntentError(err, amountCentavos)
 		c.JSON(status, body)
 		return
 	}
 
 	payment.StripePaymentIntentID = pi.ID
+	payment.ClientSecret = pi.ClientSecret
+	if payment.AmountCentavos == 0 {
+		payment.AmountCentavos = amountCentavos
+	}
 	if raw, jerr := json.Marshal(pi); jerr == nil {
 		payment.ProviderResponse = string(raw)
 	}
-	if err := app.DB.Save(&payment).Error; err != nil {
+	if err := app.DB.Save(payment).Error; err != nil {
 		app.Logger.Error().Err(err).Msg("Failed to save PaymentIntent id")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al guardar el intento de pago."})
 		return
 	}
 
-	c.JSON(http.StatusOK, PaymentIntentCreateResponse{
-		ClientSecret: pi.ClientSecret,
+	c.JSON(http.StatusOK, paymentIntentResponse(payment))
+}
+
+func paymentIntentResponse(payment *Payment) PaymentIntentCreateResponse {
+	centavos := payment.AmountCentavos
+	if centavos == 0 {
+		centavos = pesosToCentavos(payment.Amount)
+	}
+	resp := PaymentIntentCreateResponse{
 		PaymentID:    payment.ID,
-		Amount:       amountCentavos,
+		Amount:       centavos,
 		Currency:     "mxn",
-	})
+		Status:       payment.Status,
+		ClientSecret: payment.ClientSecret,
+	}
+	if payment.Status == "completed" && payment.StripePaymentIntentID == "" {
+		resp.Mock = true
+		resp.Message = "Pago de prueba (Stripe no configurado)"
+		resp.ClientSecret = ""
+	}
+	return resp
+}
+
+// cancelPaymentIntent abandons a pending diner attempt and releases its lines.
+// Completed payments are left alone. Diners are unauthenticated; the payment id
+// is an unguessable UUID returned only to the client that created it.
+func (app *App) cancelPaymentIntent(c *gin.Context) {
+	id := c.Param("id")
+	var payment Payment
+	if err := app.DB.First(&payment, "id = ?", id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Pago no encontrado."})
+		return
+	}
+	if payment.Status == "completed" {
+		c.JSON(http.StatusConflict, gin.H{"error": "El pago ya fue completado."})
+		return
+	}
+	if payment.Status == "failed" {
+		c.JSON(http.StatusOK, gin.H{"status": "failed"})
+		return
+	}
+	if payment.StripePaymentIntentID != "" {
+		if sc := app.stripeClient(); sc != nil {
+			if _, err := sc.V1PaymentIntents.Cancel(c.Request.Context(), payment.StripePaymentIntentID, nil); err != nil {
+				app.Logger.Warn().Err(err).Str("payment_id", payment.ID).Msg("Stripe cancel failed")
+				c.JSON(http.StatusConflict, gin.H{"error": "No se pudo cancelar el pago."})
+				return
+			}
+		}
+	}
+	if err := app.markPaymentFailed(&payment, "abandoned", ""); err != nil {
+		app.Logger.Error().Err(err).Str("payment_id", payment.ID).Msg("Failed to abandon payment")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al cancelar el pago."})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "failed"})
 }
 
 // handleStripeWebhook verifies the Stripe signature and completes or fails

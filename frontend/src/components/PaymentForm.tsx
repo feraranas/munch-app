@@ -56,8 +56,12 @@ function StripeCheckoutForm({
         setPaymentError(error.message || 'No se pudo confirmar el pago.');
         return;
       }
-      if (paymentIntent && (paymentIntent.status === 'succeeded' || paymentIntent.status === 'processing')) {
+      if (paymentIntent?.status === 'succeeded') {
         await onPaymentSuccess();
+        return;
+      }
+      if (paymentIntent?.status === 'processing') {
+        setPaymentError('El pago está en proceso. La cuenta se actualizará cuando Stripe lo confirme.');
         return;
       }
       setPaymentError('El pago no se completó. Intenta de nuevo.');

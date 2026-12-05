@@ -46,6 +46,7 @@ export const api = {
   updateOrder: () => `${config.apiUrl}/api/orders/update`,
   adminSessions: () => `${config.apiUrl}/api/admin/sessions`,
   paymentIntents: () => `${config.apiUrl}/api/payments/intents`,
+  cancelPaymentIntent: (id: string) => `${config.apiUrl}/api/payments/intents/${id}/cancel`,
 
   // WebSocket endpoints
   wsSession: (sessionId?: string) =>

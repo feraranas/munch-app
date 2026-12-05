@@ -37,18 +37,33 @@ type Order struct {
 
 // Payment represents a payment attempt for an order.
 // Amount is stored in pesos (float64) for consistency with Order.Total;
-// Stripe PaymentIntents use integer centavos (pesos * 100, rounded).
+// AmountCentavos is the integer MXN amount sent to Stripe.
+// IdempotencyKey is optional; when set it is unique so a retried attempt
+// cannot create a second charge. NULL keys are not unique (SQLite/Postgres).
 type Payment struct {
 	ID                    string   `json:"id" gorm:"primaryKey"`
 	OrderID               string   `json:"order_id" gorm:"index;not null"`
 	TransactionID         string   `json:"transaction_id"`
 	StripePaymentIntentID string   `json:"stripe_payment_intent_id,omitempty" gorm:"index"`
+	IdempotencyKey        *string  `json:"-" gorm:"uniqueIndex"`
 	Amount                float64  `json:"amount"`
+	AmountCentavos        int64    `json:"amount_centavos"`
 	ItemIDs               []string `json:"item_ids,omitempty" gorm:"serializer:json"`
+	ClientSecret          string   `json:"-" gorm:"type:text"`
 	Status                string   `json:"status"` // "pending", "completed", "failed"
 	ErrorMessage          string   `json:"error_message,omitempty"`
 	ProviderResponse      string   `json:"-" gorm:"type:text"` // Stripe event / PI JSON audit
 	CreatedAt             int64    `json:"created_at" gorm:"autoCreateTime"`
+}
+
+// PaymentItemReservation holds one order line for an in-flight or completed
+// payment. The composite primary key makes a concurrent second charge of the
+// same line fail at the database instead of in a read-then-insert check.
+// Rows are deleted when the payment fails or is abandoned.
+type PaymentItemReservation struct {
+	OrderID   string `json:"order_id" gorm:"primaryKey"`
+	ItemID    string `json:"item_id" gorm:"primaryKey"`
+	PaymentID string `json:"payment_id" gorm:"index;not null"`
 }
 
 // ItemClaim is a durable diner claim of a menu line item within a QR session.

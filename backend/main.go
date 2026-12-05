@@ -101,7 +101,7 @@ func (app *App) initDB() error {
 	app.Logger.Info().Str("database_url", app.Config.DatabaseURL).Msg("Connected to database")
 
 	// Auto migrate the schema
-	if err := app.DB.AutoMigrate(&StaffUser{}, &QRSession{}, &Order{}, &Payment{}, &ItemClaim{}, &MenuItem{}); err != nil {
+	if err := app.DB.AutoMigrate(&StaffUser{}, &QRSession{}, &Order{}, &Payment{}, &PaymentItemReservation{}, &ItemClaim{}, &MenuItem{}); err != nil {
 		return err
 	}
 
@@ -140,11 +140,12 @@ func (app *App) initRouter() {
 	// Public routes (no authentication required)
 	api := app.Router.Group("/api")
 	{
-		api.GET("/qr/:qrId", app.getOrderByQR)                        // Clients need this
-		api.GET("/orders/:id", app.getOrder)                          // Clients need this
-		api.GET("/menu/items", app.getMenuItems)                      // Clients need this
-		api.POST("/payments/intents", app.createPaymentIntent)        // Diners: create PaymentIntent / mock
-		api.POST("/payments/stripe/webhook", app.handleStripeWebhook) // Stripe signed webhooks
+		api.GET("/qr/:qrId", app.getOrderByQR)                            // Clients need this
+		api.GET("/orders/:id", app.getOrder)                              // Clients need this
+		api.GET("/menu/items", app.getMenuItems)                          // Clients need this
+		api.POST("/payments/intents", app.createPaymentIntent)            // Diners: create PaymentIntent / mock
+		api.POST("/payments/intents/:id/cancel", app.cancelPaymentIntent) // Diners: abandon a pending attempt
+		api.POST("/payments/stripe/webhook", app.handleStripeWebhook)     // Stripe signed webhooks
 	}
 
 	// Protected routes (authentication required)

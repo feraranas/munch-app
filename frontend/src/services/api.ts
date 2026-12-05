@@ -115,6 +115,7 @@ export interface CreateOrderPayload {
 export interface PaymentIntentPayload {
   order_id: string;
   item_ids: string[];
+  idempotency_key?: string;
 }
 
 export interface PaymentIntentResponse {
@@ -124,6 +125,7 @@ export interface PaymentIntentResponse {
   currency: string;
   mock?: boolean;
   message?: string;
+  status?: string;
 }
 
 // API Functions
@@ -269,4 +271,17 @@ export const createPaymentIntent = async (payload: PaymentIntentPayload): Promis
   }
 
   return response.json();
+};
+
+export const cancelPaymentIntent = async (paymentId: string): Promise<void> => {
+  const response = await fetch(api.cancelPaymentIntent(paymentId), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+  });
+  if (!response.ok && response.status !== 409) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.error || 'Failed to cancel payment intent');
+  }
 };
