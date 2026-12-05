@@ -1,0 +1,12 @@
+# Tuist-generated artifacts (never committed)
+*.xcodeproj
+*.xcworkspace
+Derived/
+graph.dot
+
+# Tuist-managed dependencies
+Tuist/.build
+
+# Xcode user state
+xcuserdata/
+.DS_Store

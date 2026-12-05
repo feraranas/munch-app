@@ -1,6 +1,6 @@
 # Munch App Development Makefile
 
-.PHONY: help dev dev-postgres dev-sqlite build clean migrate seed logs smoke-payments
+.PHONY: help dev dev-postgres dev-sqlite build clean migrate seed logs smoke-payments ios-generate ios-build ios-test ios-clean
 
 # Default target
 help:
@@ -15,6 +15,10 @@ help:
 	@echo "  clean           - Stop and remove all containers and volumes"
 	@echo "  smoke-payments  - Opt-in Stagehand diner smoke (not CI). Needs live app, Stripe, OpenAI, stripe CLI."
 	@echo "  fix-permissions - Fix PostgreSQL permissions for munch_user"
+	@echo "  ios-generate    - Generate the iOS Xcode project (Tuist)"
+	@echo "  ios-build       - Build the iOS waiter-POS app (simulator)"
+	@echo "  ios-test        - Run the iOS test suite (Swift Testing, simulator)"
+	@echo "  ios-clean       - Remove generated iOS project artifacts"
 	@echo "  help            - Show this help message"
 
 # Start development with PostgreSQL
@@ -86,6 +90,20 @@ fix-permissions:
 smoke-payments:
 	@test -f backend/.env || (echo "backend/.env missing"; exit 1)
 	@cd scripts/stagehand && npm install && npm run smoke
+
+# --- iOS waiter-POS app (ios/; see agent_docs/IOS_APP_PLAN.md) ---
+
+ios-generate:
+	cd ios && tuist generate --no-open
+
+ios-build:
+	cd ios && tuist xcodebuild build -scheme MunchPOS-Dev -destination 'platform=iOS Simulator,name=iPhone 17'
+
+ios-test:
+	cd ios && tuist xcodebuild test -scheme MunchPOS-Dev -destination 'platform=iOS Simulator,name=iPhone 17'
+
+ios-clean:
+	rm -rf ios/MunchPOS.xcodeproj ios/MunchPOS.xcworkspace ios/Derived ios/graph.dot ios/Tuist/.build
 
 # Run schema migration on local database
 migrate-local:

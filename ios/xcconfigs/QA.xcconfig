@@ -1,0 +1,7 @@
+// QA flavor: runs against the QA backend. Side-by-side installable with Prod/Dev.
+// TODO: set the real QA endpoint when infrastructure exists.
+#include "Base.xcconfig"
+
+PRODUCT_BUNDLE_IDENTIFIER = com.munch.pos.qa
+MUNCH_API_SCHEME = https
+MUNCH_API_HOST = qa-api.munch.example

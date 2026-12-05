@@ -28,7 +28,55 @@
 
 ---
 
-## Next goals (priority order)
+## Next goals (2026-12-05) — current priority order
+
+Context: see [`PROJECT_STATE.md`](PROJECT_STATE.md). Full picture: backend+web
+flows work locally, nothing deployed, money path has open P0s, iOS order loop
+not started. These supersede the older goals below (kept for history).
+
+### G1. Money-path correctness (P0s) — engineering
+
+- `3k4` payments idempotency (unique constraint + webhook reconciliation)
+- `40c` server-authoritative split allocations (bill must equal charge)
+- `rki` WS hub race (route session mutations through hub commands)
+- P1 companions: `g9h` (qty totals), `ukt` (paid lines deletable), `izx`
+  (duplicate-line deletion), `84a` (transactional POS order + constraints)
+
+**Proof:** extended backend tests; verify harness journeys still green.
+
+### G2. Deployable restaurant-facing URL — needs owner decisions first
+
+Decisions (Ferdinand): domain name, hosting (self-host VPS vs PaaS), region.
+Then: TLS (Caddy/nginx+certbot or PaaS edge), real prod compose with DB
+volume + restart policy + env injection (no `localhost` build args), and a
+webhook-reachable Stripe endpoint. **The diner QR flow does not work over
+plain HTTP — this is the gating product gap.**
+
+**Proof:** a phone scans a table QR on the deployed domain and pays a share.
+
+### G3. CI pipeline (`zya`) — engineering
+
+GitHub Actions: go test + frontend build/typecheck + `ios-test` + one verify
+journey on PRs. Becomes the gate for G1+ work.
+
+### G4. iOS Phase 3: order-taking loop — engineering, after `ahw`
+
+Menu cache + offline order building + send queue. Backend prerequisite:
+`ahw` (order idempotency keys) must land first. Then `3t7` (JWT refresh) and
+`zms` (WS origins) before field pilots.
+
+### G5. Cheap wins
+
+Remove `frontend/src/components/SentryHelloWorld.tsx`; delete unused
+`useWebSocket-debug.ts`; resolve stale `origin/feat/stagehand-payment-smoke`
+branch (either merge the smoke or delete it — decide).
+
+**Do not start:** TanStack Start migration (`2th` — owner decision required),
+Openpay revival, multi-tenant data model (owner decision required).
+
+---
+
+## Next goals (2026-09-20) — historical, statuses updated
 
 ### 1. Menu write path — **DONE** (PR #43)
 
@@ -49,7 +97,7 @@ Add authenticated staff/admin API (and a small UI if natural) to create, update,
 
 ---
 
-### 2. Migrate Openpay → Stripe — **implementation:** `feat/stripe-payment-element` ([`STRIPE_MIGRATION.md`](STRIPE_MIGRATION.md))
+### 2. Migrate Openpay → Stripe — **DONE** (PR #48, #49 — merged 2026-10-21)
 
 **Why:** Openpay is parked (ops overhead). Stripe is the simplest MX card rail for embedded split-check + later Apple Pay via Payment Element.
 

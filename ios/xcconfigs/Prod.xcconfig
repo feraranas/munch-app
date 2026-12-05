@@ -1,0 +1,7 @@
+// Prod flavor: release configuration against the production backend.
+// TODO: set the real production endpoint.
+#include "Base.xcconfig"
+
+PRODUCT_BUNDLE_IDENTIFIER = com.munch.pos
+MUNCH_API_SCHEME = https
+MUNCH_API_HOST = api.munch.example
