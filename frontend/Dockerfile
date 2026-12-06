@@ -48,6 +48,9 @@ COPY --from=build /app/build /usr/share/nginx/html
 # Copy custom nginx configuration
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 
+# Runtime env injection: emits /env.js from RUNTIME_* env vars at start
+COPY --chmod=755 docker/90-runtime-env.sh /docker-entrypoint.d/90-runtime-env.sh
+
 # Expose port 80
 EXPOSE 80
 

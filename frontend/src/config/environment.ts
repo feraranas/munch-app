@@ -10,11 +10,27 @@ interface AppConfig {
   };
 }
 
+// Shape of window.__MUNCH_RUNTIME__ emitted by /env.js in the prod image.
+interface RuntimeConfig {
+  apiUrl?: string;
+  wsUrl?: string;
+  frontendUrl?: string;
+  stripePublishableKey?: string;
+}
+
 const getConfig = (): AppConfig => {
-  const apiUrl = process.env.REACT_APP_API_URL || 'http://localhost:8080';
-  const wsUrl = process.env.REACT_APP_WS_URL || 'ws://localhost:8080';
-  const frontendUrl = process.env.REACT_APP_FRONTEND_URL || 'http://localhost:3000';
-  const stripePublishableKey = process.env.REACT_APP_STRIPE_PUBLISHABLE_KEY || '';
+  // Runtime overrides: the prod nginx image emits /env.js at container start
+  // (frontend/docker/90-runtime-env.sh) so one image serves any host. CRA
+  // build-time env vars remain the local/CI path.
+  const runtime = (window as unknown as { __MUNCH_RUNTIME__?: RuntimeConfig })
+    .__MUNCH_RUNTIME__;
+
+  const apiUrl = runtime?.apiUrl || process.env.REACT_APP_API_URL || 'http://localhost:8080';
+  const wsUrl = runtime?.wsUrl || process.env.REACT_APP_WS_URL || 'ws://localhost:8080';
+  const frontendUrl =
+    runtime?.frontendUrl || process.env.REACT_APP_FRONTEND_URL || 'http://localhost:3000';
+  const stripePublishableKey =
+    runtime?.stripePublishableKey || process.env.REACT_APP_STRIPE_PUBLISHABLE_KEY || '';
 
   return {
     apiUrl,
