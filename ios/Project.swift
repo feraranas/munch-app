@@ -37,8 +37,10 @@ let app = Target.target(
     ),
     dependencies: [
         .target(name: "CoreKit"),
+        .target(name: "OfflineKit"),
         .target(name: "AuthFeature"),
         .target(name: "TablesFeature"),
+        .target(name: "OrderFeature"),
     ],
     // Per-flavor bundle ids must be set here: Tuist's explicit bundleId
     // (above) outranks flavor xcconfigs.
@@ -65,7 +67,16 @@ let appTests = Target.target(
 
 let coreKitTargets = Munch.library(name: "CoreKit")
 let authFeatureTargets = Munch.library(name: "AuthFeature", dependencies: [.target(name: "CoreKit")])
-let tablesFeatureTargets = Munch.library(name: "TablesFeature", dependencies: [.target(name: "CoreKit")])
+let offlineKitTargets = Munch.library(name: "OfflineKit", dependencies: [.target(name: "CoreKit")])
+let orderFeatureTargets = Munch.library(name: "OrderFeature", dependencies: [
+    .target(name: "CoreKit"),
+    .target(name: "OfflineKit"),
+])
+let tablesFeatureTargets = Munch.library(name: "TablesFeature", dependencies: [
+    .target(name: "CoreKit"),
+    .target(name: "OfflineKit"),
+    .target(name: "OrderFeature"),
+])
 
 // MARK: - Project
 
@@ -83,13 +94,14 @@ let project = Project(
             .release(name: "Prod", xcconfig: .relativeToRoot("xcconfigs/Prod.xcconfig")),
         ]
     ),
-    targets: [app, appTests] + coreKitTargets + authFeatureTargets + tablesFeatureTargets,
+    targets: [app, appTests] + coreKitTargets + authFeatureTargets
+        + tablesFeatureTargets + offlineKitTargets + orderFeatureTargets,
     schemes: [
         .scheme(
             name: "MunchPOS-Dev",
             shared: true,
             buildAction: .buildAction(targets: ["MunchPOS"]),
-            testAction: .targets(["AppTests", "CoreKitTests", "AuthFeatureTests", "TablesFeatureTests"],
+            testAction: .targets(["AppTests", "CoreKitTests", "AuthFeatureTests", "TablesFeatureTests", "OfflineKitTests", "OrderFeatureTests"],
                 configuration: "Dev"
             ),
             runAction: .runAction(configuration: "Dev")
@@ -98,7 +110,7 @@ let project = Project(
             name: "MunchPOS-QA",
             shared: true,
             buildAction: .buildAction(targets: ["MunchPOS"]),
-            testAction: .targets(["AppTests", "CoreKitTests", "AuthFeatureTests", "TablesFeatureTests"],
+            testAction: .targets(["AppTests", "CoreKitTests", "AuthFeatureTests", "TablesFeatureTests", "OfflineKitTests", "OrderFeatureTests"],
                 configuration: "QA"
             ),
             runAction: .runAction(configuration: "QA")

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -26,13 +27,15 @@ type QRResponse struct {
 }
 
 type CreateOrderRequest struct {
-	Items []OrderItem `json:"items"`
-	Total float64     `json:"total"`
+	Items          []OrderItem `json:"items"`
+	Total          float64     `json:"total"`
+	IdempotencyKey string      `json:"idempotencyKey,omitempty"`
 }
 
 type MenuSelectionRequest struct {
-	QRID          string         `json:"qrId" binding:"required"` // QR Session ID
-	SelectedItems []SelectedItem `json:"selectedItems"`           // Array of selected items with quantities
+	QRID           string         `json:"qrId" binding:"required"` // QR Session ID
+	SelectedItems  []SelectedItem `json:"selectedItems"`           // Array of selected items with quantities
+	IdempotencyKey string         `json:"idempotencyKey,omitempty"`
 }
 
 type SelectedItem struct {
@@ -237,6 +240,41 @@ func (app *App) getOrder(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
+// idempotencyKeyFrom normalizes the order-creation idempotency key: the
+// Idempotency-Key header takes precedence over the body field; an absent or
+// blank key means "not retried, no dedup".
+func idempotencyKeyFrom(c *gin.Context, bodyKey string) *string {
+	key := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	if key == "" {
+		key = strings.TrimSpace(bodyKey)
+	}
+	if key == "" {
+		return nil
+	}
+	return &key
+}
+
+// createOrderRow inserts an order. When the insert collides with an existing
+// order carrying the same idempotency key (client retry after network loss),
+// it returns the stored row with replay=true instead of failing, so the
+// client gets the same answer for the same key every time.
+func (app *App) createOrderRow(order *Order) (replayed bool, err error) {
+	err = app.DB.Create(order).Error
+	if err == nil {
+		return false, nil
+	}
+	if !isUniqueViolation(err) || order.IdempotencyKey == nil {
+		return false, err
+	}
+	var existing Order
+	if qerr := app.DB.First(&existing, "idempotency_key = ?", *order.IdempotencyKey).Error; qerr != nil {
+		// Could not read the winner of the race; surface the original error.
+		return false, err
+	}
+	*order = existing
+	return true, nil
+}
+
 func (app *App) createOrder(c *gin.Context) {
 	var req CreateOrderRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -260,13 +298,18 @@ func (app *App) createOrder(c *gin.Context) {
 		Total:  req.Total,
 		Status: "open",
 	}
+	order.IdempotencyKey = idempotencyKeyFrom(c, req.IdempotencyKey)
 
-	if err := app.DB.Create(&order).Error; err != nil {
+	replayed, err := app.createOrderRow(&order)
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create order"})
 		return
 	}
-
-	c.JSON(http.StatusCreated, order)
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
+	}
+	c.JSON(status, order)
 }
 
 type publicMenuItem struct {
@@ -595,31 +638,41 @@ func (app *App) POSOrder(c *gin.Context) {
 		Total:     total,
 		Status:    "open",
 	}
+	order.IdempotencyKey = idempotencyKeyFrom(c, req.IdempotencyKey)
 
-	if err := app.DB.Create(&order).Error; err != nil {
+	replayed, err := app.createOrderRow(&order)
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create order"})
 		return
 	}
 
-	// Update QR session to point to this order
-	qrSession.CurrentOrder = &orderID
-	if err := app.DB.Save(&qrSession).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update QR session"})
-		return
+	// Point the QR session at the new order — but only when this call
+	// actually created it. A replay of an older key must not regress
+	// CurrentOrder if the table has since moved to a newer order.
+	if !replayed {
+		qrSession.CurrentOrder = &order.ID
+		if err := app.DB.Save(&qrSession).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update QR session"})
+			return
+		}
 	}
 
-	// Return the created order with items parsed back
+	// Return the created (or replayed) order with items parsed back
 	var items []OrderItem
 	json.Unmarshal([]byte(order.Items), &items)
 
 	response := map[string]interface{}{
 		"id":         order.ID,
-		"qr_id":      req.QRID,
+		"qr_id":      order.QRSession,
 		"items":      items,
 		"total":      order.Total,
 		"status":     order.Status,
 		"created_at": order.CreatedAt,
 	}
 
-	c.JSON(http.StatusCreated, response)
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
+	}
+	c.JSON(status, response)
 }
