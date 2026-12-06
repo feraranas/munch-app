@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreKit
+import OfflineKit
 import AuthFeature
 import TablesFeature
 
@@ -9,6 +10,7 @@ import TablesFeature
 struct RootView: View {
     private let configuration: AppConfig
     private let sessionStore: SessionStoring
+    private let supportDirectory: URL
 
     @State private var session: StaffSession?
     @State private var sessionNeedsRestore = true
@@ -16,15 +18,15 @@ struct RootView: View {
     init(configuration: AppConfig, sessionStore: SessionStoring) {
         self.configuration = configuration
         self.sessionStore = sessionStore
+        supportDirectory = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("munch", isDirectory: true)
     }
 
     var body: some View {
         Group {
-            if let session {
-                SessionsView(sessionsService: SessionsClient(
-                    baseURL: configuration.baseURL,
-                    tokenProvider: { session.token }
-                ))
+            if session != nil {
+                authenticatedHome
             } else {
                 LoginView(
                     auth: AuthClient(baseURL: configuration.baseURL),
@@ -42,5 +44,32 @@ struct RootView: View {
             session = (try? await sessionStore.load()) ?? nil
             sessionNeedsRestore = false
         }
+    }
+
+    @ViewBuilder
+    private var authenticatedHome: some View {
+        let active = session!
+        SessionsView(
+            sessionsService: SessionsClient(
+                baseURL: configuration.baseURL,
+                tokenProvider: { active.token }
+            ),
+            menuService: MenuClient(
+                baseURL: configuration.baseURL,
+                tokenProvider: { active.token }
+            ),
+            menuCache: MenuDiskCache(directory: supportDirectory.appendingPathComponent("menu")),
+            orderQueue: OrderSendQueue(
+                store: OrderDiskQueue(directory: supportDirectory.appendingPathComponent("orders")),
+                sender: POSOrderClient(
+                    baseURL: configuration.baseURL,
+                    tokenProvider: { active.token }
+                )
+            ),
+            onSignOut: {
+                session = nil
+                Task { try? await sessionStore.clear() }
+            }
+        )
     }
 }

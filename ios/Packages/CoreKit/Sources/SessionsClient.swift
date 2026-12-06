@@ -117,51 +117,24 @@ public protocol SessionsServicing: Sendable {
 }
 
 public struct SessionsClient: SessionsServicing {
-    private let baseURL: URL
-    private let tokenProvider: @Sendable () async throws -> String
-    private let urlSession: URLSession
-    private let jsonEncoder = JSONEncoder()
-    private let jsonDecoder = JSONDecoder()
+    private let api: AuthorizedAPIClient
 
     public init(
         baseURL: URL,
         tokenProvider: @escaping @Sendable () async throws -> String,
         urlSession: URLSession = .shared
     ) {
-        self.baseURL = baseURL
-        self.tokenProvider = tokenProvider
-        self.urlSession = urlSession
+        api = AuthorizedAPIClient(baseURL: baseURL, tokenProvider: tokenProvider, urlSession: urlSession)
     }
 
     public func listSessions() async throws -> [QRSessionSummary] {
-        let data = try await authorizedRequest(path: "api/admin/sessions", method: "GET", body: nil)
-        return try jsonDecoder.decode(QRSessionListResponse.self, from: data).sessions
+        let data = try await api.send(path: "api/admin/sessions", method: "GET", body: nil)
+        return try api.jsonDecoder.decode(QRSessionListResponse.self, from: data).sessions
     }
 
     public func createSession(tableNumber: String?) async throws -> QRSessionCreated {
-        let body = try jsonEncoder.encode(CreateQRSessionRequest(tableNumber: tableNumber))
-        let data = try await authorizedRequest(path: "api/qr/create", method: "POST", body: body)
-        return try jsonDecoder.decode(QRSessionCreated.self, from: data)
-    }
-
-    /// Adds `Authorization: Bearer <jwt>` to every protected call
-    /// (mirrors backend authMiddleware).
-    private func authorizedRequest(path: String, method: String, body: Data?) async throws -> Data {
-        var request = URLRequest(url: baseURL.appendingPathComponent(path))
-        request.httpMethod = method
-        if let body {
-            request.httpBody = body
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-        request.setValue("Bearer \(try await tokenProvider())", forHTTPHeaderField: "Authorization")
-
-        let (data, response) = try await urlSession.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError.invalidResponse
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            throw APIError.rejected(status: http.statusCode)
-        }
-        return data
+        let body = try api.jsonEncoder.encode(CreateQRSessionRequest(tableNumber: tableNumber))
+        let data = try await api.send(path: "api/qr/create", method: "POST", body: body)
+        return try api.jsonDecoder.decode(QRSessionCreated.self, from: data)
     }
 }
