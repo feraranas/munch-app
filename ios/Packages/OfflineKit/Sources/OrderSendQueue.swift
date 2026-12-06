@@ -60,28 +60,57 @@ public struct PendingOrder: Codable, Sendable, Equatable, Identifiable {
 
 /// One order line as built by the waiter. `itemID` = menu item id
 /// (server-priced); `lineID` = the client's unique id for the line.
+/// `modifierIDs` are catalog modifier choices; `kitchenNote` is the
+/// free-text instruction sent to the kitchen.
 public struct SelectedLine: Codable, Sendable, Equatable, Identifiable {
     public let itemID: String
     public let lineID: String
     public var qty: Int
+    public var modifierIDs: [String]
+    public var kitchenNote: String
 
-    public init(itemID: String, lineID: String = UUID().uuidString, qty: Int) {
+    public init(
+        itemID: String, lineID: String = UUID().uuidString, qty: Int,
+        modifierIDs: [String] = [], kitchenNote: String = ""
+    ) {
         self.itemID = itemID
         self.lineID = lineID
         self.qty = qty
+        self.modifierIDs = modifierIDs
+        self.kitchenNote = kitchenNote
     }
 
     enum CodingKeys: String, CodingKey {
         case itemID = "item_id"
         case lineID = "line_id"
         case qty
+        case modifierIDs = "modifier_ids"
+        case kitchenNote = "kitchen_note"
+    }
+
+    /// Forward-compatible decode: lines written before A1 lack
+    /// modifier_ids/kitchen_note — default them instead of failing the
+    /// whole queue file (an undecodable queue must never block a shift).
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        itemID = try container.decode(String.self, forKey: .itemID)
+        lineID = try container.decode(String.self, forKey: .lineID)
+        qty = try container.decode(Int.self, forKey: .qty)
+        modifierIDs = try container.decodeIfPresent([String].self, forKey: .modifierIDs) ?? []
+        kitchenNote = try container.decodeIfPresent(String.self, forKey: .kitchenNote) ?? ""
     }
 
     /// `Identifiable` for SwiftUI lists — the line id is unique per order.
     public var id: String { lineID }
 
     var asDTO: SelectedItemDTO {
-        SelectedItemDTO(id: itemID, menuId: lineID, qty: qty)
+        SelectedItemDTO(
+            id: itemID,
+            menuId: lineID,
+            qty: qty,
+            modifiers: modifierIDs.isEmpty ? nil : modifierIDs,
+            kitchenNote: kitchenNote.isEmpty ? nil : kitchenNote
+        )
     }
 }
 

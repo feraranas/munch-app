@@ -11,7 +11,7 @@ import (
 func setupOrderHTTPApp(t *testing.T) (*App, string) {
 	t.Helper()
 	app, token := setupMenuHTTPApp(t)
-	if err := app.DB.AutoMigrate(&QRSession{}, &Order{}, &Payment{}, &PaymentItemReservation{}); err != nil {
+	if err := app.DB.AutoMigrate(&QRSession{}, &Order{}, &Payment{}, &PaymentItemReservation{}, &MenuModifierGroup{}, &MenuModifier{}, &MenuItemModifierGroup{}); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	return app, token

@@ -5,17 +5,30 @@ import Foundation
 /// One selected line for `POST /api/pos/order`.
 /// `id` = menu item id (server looks up catalog price); `menuId` = the
 /// client's unique line id (backend requires it non-empty); `qty` ≥ 1.
+/// `modifiers` are modifier IDs — the server resolves names/prices.
 public struct SelectedItemDTO: Codable, Sendable, Equatable {
     public let id: String
     public let menuId: String
     public let qty: Int
     public let toppings: [ToppingDTO]?
+    public let modifiers: [String]?
+    public let kitchenNote: String?
 
-    public init(id: String, menuId: String, qty: Int, toppings: [ToppingDTO]? = nil) {
+    enum CodingKeys: String, CodingKey {
+        case id, menuId, qty, toppings, modifiers
+        case kitchenNote = "kitchenNote"
+    }
+
+    public init(
+        id: String, menuId: String, qty: Int,
+        toppings: [ToppingDTO]? = nil, modifiers: [String]? = nil, kitchenNote: String? = nil
+    ) {
         self.id = id
         self.menuId = menuId
         self.qty = qty
         self.toppings = toppings
+        self.modifiers = modifiers
+        self.kitchenNote = kitchenNote
     }
 }
 

@@ -57,13 +57,105 @@ public final class OrderBuilderViewModel {
 
     // MARK: Building lines
 
-    public func add(itemID: String) {
-        // One line per menu item; repeated taps bump the qty (fat-target POS).
-        if let index = lines.firstIndex(where: { $0.itemID == itemID }) {
+    /// Missing forced groups for an item, given already-chosen modifier IDs.
+    func missingRequiredGroups(for item: MenuItemDTO, chosen: [String]) -> [ModifierGroupDTO] {
+        let chosenSet = Set(chosen)
+        return (item.modifierGroups ?? []).filter { group in
+            guard group.required else { return false }
+            let count = group.modifiers.filter { chosenSet.contains($0.id) }.count
+            return count < max(1, group.minSelections)
+        }
+    }
+
+    /// Tap on a menu item: forced groups first (picker sheet), then the
+    /// line lands with its choices. Optional-only items go straight in.
+    public func tap(itemID: String) {
+        guard let item = menu.first(where: { $0.id == itemID }) else { return }
+        let missing = missingRequiredGroups(for: item, chosen: [])
+        if let first = missing.first {
+            pendingForcedChoices = ForcedChoicesState(item: item, remaining: Array(missing.dropFirst()), chosen: [])
+            activeForcedGroup = first
+        } else {
+            add(itemID: itemID)
+        }
+    }
+
+    /// State machine for the forced-choice sheet.
+    public struct ForcedChoicesState: Equatable {
+        public let item: MenuItemDTO
+        public let remaining: [ModifierGroupDTO]
+        public var chosen: [ModifierDTO]
+
+        /// The line is complete when every remaining group is satisfied.
+        public var isComplete: Bool { remaining.isEmpty }
+
+        /// Can the waiter confirm the active group? (min selections met)
+        public func canConfirm(activeGroup: ModifierGroupDTO?) -> Bool {
+            guard let group = activeGroup else { return false }
+            let count = chosen.filter { chosenMod in
+                group.modifiers.contains(where: { $0.id == chosenMod.id })
+            }.count
+            return count >= max(1, group.minSelections)
+        }
+    }
+
+    public private(set) var pendingForcedChoices: ForcedChoicesState?
+    public private(set) var activeForcedGroup: ModifierGroupDTO?
+
+    public func toggleForcedChoice(_ modifier: ModifierDTO) {
+        guard let state = pendingForcedChoices, let group = activeForcedGroup else { return }
+        var chosen = state.chosen
+        if let index = chosen.firstIndex(where: { $0.id == modifier.id }) {
+            chosen.remove(at: index)
+        } else if group.maxSelections == 0 || chosen.count < group.maxSelections {
+            chosen.append(modifier)
+        }
+        pendingForcedChoices = ForcedChoicesState(
+            item: state.item, remaining: state.remaining, chosen: chosen
+        )
+    }
+
+    /// Confirms the current group; advances to the next forced group or
+    /// completes the line.
+    public func confirmForcedGroup() {
+        guard let state = pendingForcedChoices, let group = activeForcedGroup else { return }
+        let count = state.chosen.filter { group.modifiers.contains($0) }.count
+        guard count >= max(1, group.minSelections) else { return }
+
+        var remaining = state.remaining
+        if let next = remaining.first {
+            activeForcedGroup = next
+            remaining.removeFirst()
+            pendingForcedChoices = ForcedChoicesState(
+                item: state.item, remaining: remaining, chosen: state.chosen
+            )
+        } else {
+            let item = state.item
+            let modifierIDs = state.chosen.map { $0.id }
+            pendingForcedChoices = nil
+            activeForcedGroup = nil
+            add(itemID: item.id, modifierIDs: modifierIDs)
+        }
+    }
+
+    public func cancelForcedChoices() {
+        pendingForcedChoices = nil
+        activeForcedGroup = nil
+    }
+
+    public func add(itemID: String, modifierIDs: [String] = []) {
+        // One line per menu item + modifier combo; repeated taps bump the
+        // qty (fat-target POS).
+        if let index = lines.firstIndex(where: { $0.itemID == itemID && $0.modifierIDs == modifierIDs }) {
             lines[index].qty += 1
         } else {
-            lines.append(SelectedLine(itemID: itemID, qty: 1))
+            lines.append(SelectedLine(itemID: itemID, qty: 1, modifierIDs: modifierIDs))
         }
+    }
+
+    public func setKitchenNote(_ note: String, lineID: String) {
+        guard let index = lines.firstIndex(where: { $0.lineID == lineID }) else { return }
+        lines[index].kitchenNote = note
     }
 
     public func increment(lineID: String) {
@@ -88,8 +180,14 @@ public final class OrderBuilderViewModel {
     /// total comes from the server response.
     public var localEstimate: Double {
         let byID = Dictionary(uniqueKeysWithValues: menu.map { ($0.id, $0) })
+        let modByID = Dictionary(
+            uniqueKeysWithValues: menu.flatMap { $0.modifierGroups ?? [] }.flatMap { $0.modifiers }
+                .map { ($0.id, $0) }
+        )
         return lines.reduce(0.0) { sum, line in
-            sum + (byID[line.itemID]?.price ?? 0) * Double(line.qty)
+            let itemPrice = byID[line.itemID]?.price ?? 0
+            let modsPrice = line.modifierIDs.reduce(0.0) { $0 + (modByID[$1]?.price ?? 0) }
+            return sum + (itemPrice + modsPrice) * Double(line.qty)
         }
     }
 

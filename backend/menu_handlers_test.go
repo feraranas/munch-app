@@ -25,7 +25,7 @@ func setupMenuHTTPApp(t *testing.T) (*App, string) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&StaffUser{}, &MenuItem{}); err != nil {
+	if err := db.AutoMigrate(&StaffUser{}, &MenuItem{}, &MenuModifierGroup{}, &MenuModifier{}, &MenuItemModifierGroup{}); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	if err := seedMenuItems(db); err != nil {

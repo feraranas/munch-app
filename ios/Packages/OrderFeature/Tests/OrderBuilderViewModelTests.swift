@@ -144,4 +144,96 @@ struct OrderBuilderViewModelTests {
         let all = await store.loadAll()
         #expect(all[0].status == .failed)
     }
+
+    // MARK: A1 forced choices
+
+    /// An item with a required group opens the picker instead of landing
+    /// directly; confirming completes the line with the chosen modifiers.
+    @Test func forcedChoiceFlow() async {
+        var menu = StubMenu().result
+        if case .success(let items) = menu {
+            menu = .success(items + [MenuItemDTO(
+                id: "burrito_pollo", name: "Burrito de Pollo", price: 13.99,
+                modifierGroups: [ModifierGroupDTO(
+                    id: "termino", name: "Término", required: true,
+                    minSelections: 1, maxSelections: 1,
+                    modifiers: [
+                        ModifierDTO(id: "medio", name: "Medio", price: 0),
+                        ModifierDTO(id: "bien", name: "Bien hecha", price: 0),
+                    ]
+                )]
+            )])
+        }
+        let model = makeViewModel(menu: StubMenu(result: menu))
+        await model.loadMenu()
+
+        model.tap(itemID: "burrito_pollo")
+
+        #expect(model.pendingForcedChoices != nil, "required group opens the picker")
+        #expect(model.activeForcedGroup?.id == "termino")
+
+        guard let bien = model.activeForcedGroup?.modifiers.first(where: { $0.id == "bien" }) else {
+            Issue.record("termino modifiers missing")
+            return
+        }
+        model.toggleForcedChoice(bien)
+        #expect(model.pendingForcedChoices?.canConfirm(activeGroup: model.activeForcedGroup) == true)
+        model.confirmForcedGroup()
+
+        #expect(model.pendingForcedChoices == nil, "line completed")
+        #expect(model.lines.count == 1)
+        #expect(model.lines[0].modifierIDs == ["bien"])
+        #expect(model.localEstimate == 13.99, "free modifier adds nothing")
+    }
+
+    /// An item with no required groups lands directly (no picker).
+    @Test func optionalOnlyItemLandsDirectly() async {
+        let model = makeViewModel()
+        await model.loadMenu()
+
+        model.tap(itemID: "tacos_pastor")
+
+        #expect(model.pendingForcedChoices == nil)
+        #expect(model.lines.count == 1)
+        #expect(model.lines[0].modifierIDs.isEmpty)
+    }
+
+    /// Modifier prices count in the local estimate.
+    @Test func estimateIncludesModifierPrices() async {
+        var menu = StubMenu().result
+        if case .success(let items) = menu {
+            menu = .success(items + [MenuItemDTO(
+                id: "burrito_pollo", name: "Burrito de Pollo", price: 13.99,
+                modifierGroups: [ModifierGroupDTO(
+                    id: "termino", name: "Término", required: true,
+                    minSelections: 1, maxSelections: 1,
+                    modifiers: [ModifierDTO(id: "bien", name: "Bien hecha", price: 0),
+                                ModifierDTO(id: "con_tocino", name: "Con tocino", price: 2.50)]
+                )]
+            )])
+        }
+        let model = makeViewModel(menu: StubMenu(result: menu))
+        await model.loadMenu()
+
+        model.tap(itemID: "burrito_pollo")
+        guard let tocino = model.activeForcedGroup?.modifiers.first(where: { $0.id == "con_tocino" }) else {
+            Issue.record("modifiers missing")
+            return
+        }
+        model.toggleForcedChoice(tocino)
+        model.confirmForcedGroup()
+
+        #expect(abs(model.localEstimate - 16.49) < 0.001, "item + paid modifier")
+    }
+
+    /// Kitchen notes ride on the line.
+    @Test func setKitchenNote() async {
+        let model = makeViewModel()
+        await model.loadMenu()
+        model.add(itemID: "tacos_pastor")
+
+        model.setKitchenNote("sin cebolla", lineID: model.lines[0].lineID)
+
+        #expect(model.lines[0].kitchenNote == "sin cebolla")
+    }
 }

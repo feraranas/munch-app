@@ -43,6 +43,12 @@ type SelectedItem struct {
 	MenuID   string    `json:"menuId"`             // Specific item ID from selection
 	Qty      int       `json:"qty"`                // Quantity
 	Toppings []Topping `json:"toppings,omitempty"` // Selected toppings
+	// Comandera fields (A1): modifier IDs (server resolves names/prices
+	// from the catalog), free-text kitchen note, course (tiempo), seat.
+	Modifiers   []string `json:"modifiers,omitempty"`
+	KitchenNote string   `json:"kitchenNote,omitempty"`
+	Course      int      `json:"course,omitempty"`
+	Seat        int      `json:"seat,omitempty"`
 }
 
 type OrderItem struct {
@@ -52,17 +58,33 @@ type OrderItem struct {
 	Price    float64   `json:"price"`
 	Qty      int       `json:"qty"`
 	Toppings []Topping `json:"toppings,omitempty"`
+	// Comandera fields (A1). Modifiers are snapshots resolved from the
+	// catalog at order time (client sends IDs only); Price is per unit.
+	Modifiers   []OrderModifier `json:"modifiers,omitempty"`
+	KitchenNote string          `json:"kitchen_note,omitempty"`
+	Course      int             `json:"course,omitempty"` // 1=entradas, 2=principal, ... (tiempos)
+	Seat        int             `json:"seat,omitempty"`   // comensal number, 0 = unassigned
+}
+
+// OrderModifier is the order-line snapshot of a chosen MenuModifier.
+type OrderModifier struct {
+	ID    string  `json:"id"`
+	Name  string  `json:"name"`
+	Price float64 `json:"price"`
 }
 
 var (
 	errMissingLineID = errors.New("missing line id")
 	errNoValidItems  = errors.New("no valid items")
+	// A1: modifier selection errors (HTTP 400 with a group-named message).
+	errUnknownModifier = errors.New("unknown modifier")
+	errForcedModifier  = errors.New("required modifier choice not satisfied")
 )
 
 // buildPricedOrderItems prices each selected line from the menu catalog.
-// Topping prices come from the catalog, never from the request body.
-// The total multiplies by quantity and is rounded to centavos so the stored
-// bill matches the integer amount a later payment will charge.
+// Topping and modifier prices come from the catalog, never from the request
+// body. The total multiplies by quantity and is rounded to centavos so the
+// stored bill matches the integer amount a later payment will charge.
 func buildPricedOrderItems(db *gorm.DB, selected []SelectedItem) ([]OrderItem, float64, error) {
 	var orderItems []OrderItem
 	var total float64
@@ -77,15 +99,28 @@ func buildPricedOrderItems(db *gorm.DB, selected []SelectedItem) ([]OrderItem, f
 		if err != nil {
 			continue
 		}
+		// Forced-choice validation: every required group attached to this
+		// item must be satisfied by the client's modifier selection.
+		if err := validateForcedModifierGroups(db, menuItem, selectedItem.Modifiers); err != nil {
+			return nil, 0, err
+		}
+		mods, modsUnit, err := catalogModifiers(db, selectedItem.Modifiers)
+		if err != nil {
+			return nil, 0, err
+		}
 		toppings := catalogToppings(menuItem, selectedItem.Toppings)
-		unit := lineItemUnitPrice(menuItem, toppings)
+		unit := lineItemUnitPrice(menuItem, toppings) + modsUnit
 		orderItems = append(orderItems, OrderItem{
-			ID:       menuItem.ID,
-			MenuID:   selectedItem.MenuID,
-			Name:     menuItem.Name,
-			Price:    menuItem.Price,
-			Qty:      selectedItem.Qty,
-			Toppings: toppings,
+			ID:          menuItem.ID,
+			MenuID:      selectedItem.MenuID,
+			Name:        menuItem.Name,
+			Price:       menuItem.Price,
+			Qty:         selectedItem.Qty,
+			Toppings:    toppings,
+			Modifiers:   mods,
+			KitchenNote: strings.TrimSpace(selectedItem.KitchenNote),
+			Course:      selectedItem.Course,
+			Seat:        selectedItem.Seat,
 		})
 		total += unit * float64(selectedItem.Qty)
 	}
@@ -96,12 +131,100 @@ func buildPricedOrderItems(db *gorm.DB, selected []SelectedItem) ([]OrderItem, f
 	return orderItems, total, nil
 }
 
+// catalogModifiers resolves modifier IDs into order-line snapshots (name and
+// price from the catalog) and returns the per-unit addition. Unknown IDs are
+// rejected rather than silently dropped so the kitchen ticket always matches
+// what the waiter saw on the terminal.
+func catalogModifiers(db *gorm.DB, ids []string) ([]OrderModifier, float64, error) {
+	if len(ids) == 0 {
+		return nil, 0, nil
+	}
+	unique := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	var rows []MenuModifier
+	if err := db.Where("id IN ?", unique).Order("sort_order ASC, id ASC").Find(&rows).Error; err != nil {
+		return nil, 0, err
+	}
+	if len(rows) != len(unique) {
+		return nil, 0, errUnknownModifier
+	}
+	mods := make([]OrderModifier, 0, len(rows))
+	var unit float64
+	for _, row := range rows {
+		mods = append(mods, OrderModifier{ID: row.ID, Name: row.Name, Price: row.Price})
+		unit += row.Price
+	}
+	return mods, unit, nil
+}
+
+// validateForcedModifierGroups checks every required group attached to the
+// item: the client's selection must name between MinSelections and
+// MaxSelections modifiers of that group.
+func validateForcedModifierGroups(db *gorm.DB, menuItem *MenuItem, chosenIDs []string) error {
+	var groupIDs []string
+	if err := db.Model(&MenuItemModifierGroup{}).
+		Where("menu_item_id = ?", menuItem.ID).
+		Pluck("group_id", &groupIDs).Error; err != nil {
+		return err
+	}
+	if len(groupIDs) == 0 {
+		return nil
+	}
+	var groups []MenuModifierGroup
+	if err := db.Where("id IN ? AND required = ?", groupIDs, true).Find(&groups).Error; err != nil {
+		return err
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	// Which groups did the client's chosen modifiers belong to, and how
+	// many selections per group?
+	chosen := make(map[string]bool)
+	chosenCount := make(map[string]int)
+	var chosenRows []MenuModifier
+	if len(chosenIDs) > 0 {
+		if err := db.Where("id IN ?", chosenIDs).Find(&chosenRows).Error; err != nil {
+			return err
+		}
+		for _, row := range chosenRows {
+			chosen[row.GroupID] = true
+			chosenCount[row.GroupID]++
+		}
+	}
+	for _, group := range groups {
+		minSel := group.MinSelections
+		if minSel < 1 {
+			minSel = 1
+		}
+		count := chosenCount[group.ID]
+		if count < minSel {
+			return fmt.Errorf("%w: missing required choice %q", errForcedModifier, group.Name)
+		}
+		if group.MaxSelections > 0 && count > group.MaxSelections {
+			return fmt.Errorf("%w: too many choices for %q (max %d)", errForcedModifier, group.Name, group.MaxSelections)
+		}
+	}
+	return nil
+}
+
 func lineTotalPesos(item OrderItem) float64 {
 	qty := item.Qty
 	if qty <= 0 {
 		qty = 1
 	}
-	return lineItemUnitPrice(&MenuItem{Price: item.Price}, item.Toppings) * float64(qty)
+	unit := lineItemUnitPrice(&MenuItem{Price: item.Price}, item.Toppings)
+	for _, mod := range item.Modifiers {
+		unit += mod.Price
+	}
+	return unit * float64(qty)
 }
 
 func (app *App) createQRSession(c *gin.Context) {
@@ -312,14 +435,30 @@ func (app *App) createOrder(c *gin.Context) {
 	c.JSON(status, order)
 }
 
-type publicMenuItem struct {
-	ID       string    `json:"id"`
-	Name     string    `json:"name"`
-	Price    float64   `json:"price"`
-	Toppings []Topping `json:"toppings,omitempty"`
+type publicModifier struct {
+	ID    string  `json:"id"`
+	Name  string  `json:"name"`
+	Price float64 `json:"price"`
 }
 
-func toPublicMenuItems(items []MenuItem) []publicMenuItem {
+type publicModifierGroup struct {
+	ID            string           `json:"id"`
+	Name          string           `json:"name"`
+	Required      bool             `json:"required"`
+	MinSelections int              `json:"min_selections"`
+	MaxSelections int              `json:"max_selections"`
+	Modifiers     []publicModifier `json:"modifiers"`
+}
+
+type publicMenuItem struct {
+	ID             string                `json:"id"`
+	Name           string                `json:"name"`
+	Price          float64               `json:"price"`
+	Toppings       []Topping             `json:"toppings,omitempty"`
+	ModifierGroups []publicModifierGroup `json:"modifier_groups,omitempty"`
+}
+
+func toPublicMenuItems(db *gorm.DB, items []MenuItem) []publicMenuItem {
 	out := make([]publicMenuItem, 0, len(items))
 	for _, it := range items {
 		out = append(out, publicMenuItem{
@@ -328,6 +467,29 @@ func toPublicMenuItems(items []MenuItem) []publicMenuItem {
 			Price:    it.Price,
 			Toppings: it.Toppings,
 		})
+	}
+	// Attach modifier groups (N small queries; catalog is tiny in v1).
+	for i := range out {
+		groups, mods, err := modifierGroupsForItem(db, out[i].ID)
+		if err != nil || len(groups) == 0 {
+			continue
+		}
+		modsByGroup := make(map[string][]publicModifier, len(groups))
+		for _, m := range mods {
+			modsByGroup[m.GroupID] = append(modsByGroup[m.GroupID], publicModifier{ID: m.ID, Name: m.Name, Price: m.Price})
+		}
+		pgs := make([]publicModifierGroup, 0, len(groups))
+		for _, g := range groups {
+			pgs = append(pgs, publicModifierGroup{
+				ID:            g.ID,
+				Name:          g.Name,
+				Required:      g.Required,
+				MinSelections: g.MinSelections,
+				MaxSelections: g.MaxSelections,
+				Modifiers:     modsByGroup[g.ID],
+			})
+		}
+		out[i].ModifierGroups = pgs
 	}
 	return out
 }
@@ -346,17 +508,19 @@ func writeMenuError(c *gin.Context, err error) {
 }
 
 type createMenuItemRequest struct {
-	ID       string    `json:"id"`
-	Name     string    `json:"name"`
-	Price    float64   `json:"price"`
-	Toppings []Topping `json:"toppings"`
+	ID             string    `json:"id"`
+	Name           string    `json:"name"`
+	Price          float64   `json:"price"`
+	Toppings       []Topping `json:"toppings"`
+	ModifierGroups []string  `json:"modifier_groups,omitempty"` // group IDs to attach
 }
 
 type updateMenuItemRequest struct {
-	Name     *string    `json:"name"`
-	Price    *float64   `json:"price"`
-	Toppings *[]Topping `json:"toppings"`
-	Active   *bool      `json:"active"`
+	Name           *string    `json:"name"`
+	Price          *float64   `json:"price"`
+	Toppings       *[]Topping `json:"toppings"`
+	Active         *bool      `json:"active"`
+	ModifierGroups *[]string  `json:"modifier_groups,omitempty"` // present = replace attachments
 }
 
 // Get available menu items for diners/POS (active rows only).
@@ -367,7 +531,7 @@ func (app *App) getMenuItems(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"items": toPublicMenuItems(items),
+		"items": toPublicMenuItems(app.DB, items),
 	})
 }
 
@@ -396,6 +560,10 @@ func (app *App) createMenuItemHandler(c *gin.Context) {
 		writeMenuError(c, err)
 		return
 	}
+	if err := attachModifierGroups(app.DB, []string{item.ID}, req.ModifierGroups); err != nil {
+		writeMenuError(c, err)
+		return
+	}
 	c.JSON(http.StatusCreated, item)
 }
 
@@ -416,7 +584,130 @@ func (app *App) updateMenuItemHandler(c *gin.Context) {
 		writeMenuError(c, err)
 		return
 	}
+	if req.ModifierGroups != nil {
+		if err := app.DB.Where("menu_item_id = ?", id).Delete(&MenuItemModifierGroup{}).Error; err != nil {
+			writeMenuError(c, err)
+			return
+		}
+		if err := attachModifierGroups(app.DB, []string{id}, *req.ModifierGroups); err != nil {
+			writeMenuError(c, err)
+			return
+		}
+	}
 	c.JSON(http.StatusOK, item)
+}
+
+// --- Modifier group admin CRUD (A1) ---
+
+// ModifierGroupPayload is the group + nested modifiers + item attachments.
+// ID is optional: omitted = slug from name; provided = must be snake_case.
+type ModifierGroupPayload struct {
+	ID            string              `json:"id,omitempty"`
+	Name          string              `json:"name"`
+	Required      bool                `json:"required"`
+	MinSelections int                 `json:"min_selections"`
+	MaxSelections int                 `json:"max_selections"`
+	Modifiers     []MenuModifierInput `json:"modifiers"`
+	Items         []string            `json:"items"`
+}
+
+func (p ModifierGroupPayload) toInput() MenuModifierGroupInput {
+	return MenuModifierGroupInput{
+		Name:          p.Name,
+		Required:      p.Required,
+		MinSelections: p.MinSelections,
+		MaxSelections: p.MaxSelections,
+		Modifiers:     p.Modifiers,
+		Items:         p.Items,
+	}
+}
+
+func (p ModifierGroupPayload) id() string { return p.ID }
+
+// modifierGroupResponse is the admin wire shape: group + modifiers + items.
+type modifierGroupResponse struct {
+	MenuModifierGroup
+	Modifiers []MenuModifier `json:"modifiers"`
+	Items     []string       `json:"items"`
+}
+
+func (app *App) listModifierGroupsHandler(c *gin.Context) {
+	groups, mods, err := listModifierGroups(app.DB)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch modifier groups"})
+		return
+	}
+	modsByGroup := make(map[string][]MenuModifier, len(groups))
+	for _, m := range mods {
+		modsByGroup[m.GroupID] = append(modsByGroup[m.GroupID], m)
+	}
+	var attachments []MenuItemModifierGroup
+	if err := app.DB.Find(&attachments).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch modifier attachments"})
+		return
+	}
+	itemsByGroup := make(map[string][]string)
+	for _, a := range attachments {
+		itemsByGroup[a.GroupID] = append(itemsByGroup[a.GroupID], a.MenuItemID)
+	}
+	out := make([]modifierGroupResponse, 0, len(groups))
+	for _, g := range groups {
+		out = append(out, modifierGroupResponse{
+			MenuModifierGroup: g,
+			Modifiers:         modsByGroup[g.ID],
+			Items:             itemsByGroup[g.ID],
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"groups": out})
+}
+
+func (app *App) createModifierGroupHandler(c *gin.Context) {
+	var req ModifierGroupPayload
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request: " + err.Error()})
+		return
+	}
+	group, err := createModifierGroup(app.DB, req.ID, req.toInput())
+	if err != nil {
+		writeModifierError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, group)
+}
+
+func (app *App) updateModifierGroupHandler(c *gin.Context) {
+	id := c.Param("id")
+	var req ModifierGroupPayload
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request: " + err.Error()})
+		return
+	}
+	group, err := updateModifierGroup(app.DB, id, req.toInput())
+	if err != nil {
+		writeModifierError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, group)
+}
+
+func (app *App) deleteModifierGroupHandler(c *gin.Context) {
+	id := c.Param("id")
+	if err := deleteModifierGroup(app.DB, id); err != nil {
+		writeModifierError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"id": id, "deleted": true})
+}
+
+func writeModifierError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, ErrModifierGroupNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+	case errors.Is(err, ErrModifierGroupValidation), errors.Is(err, ErrMenuValidation):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	default:
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update modifier groups"})
+	}
 }
 
 func (app *App) archiveMenuItemHandler(c *gin.Context) {
@@ -510,6 +801,10 @@ func (app *App) updateOrder(c *gin.Context) {
 	orderItems, _, err := buildPricedOrderItems(app.DB, req.SelectedItems)
 	if errors.Is(err, errMissingLineID) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid item: missing unique identifier"})
+		return
+	}
+	if errors.Is(err, errForcedModifier) || errors.Is(err, errUnknownModifier) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	if err != nil {
@@ -614,6 +909,10 @@ func (app *App) POSOrder(c *gin.Context) {
 	if errors.Is(err, errMissingLineID) {
 		log.Printf("POSOrder: selected item missing MenuID")
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid item: missing unique identifier"})
+		return
+	}
+	if errors.Is(err, errForcedModifier) || errors.Is(err, errUnknownModifier) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	if err != nil {

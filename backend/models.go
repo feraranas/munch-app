@@ -107,6 +107,55 @@ type MenuItem struct {
 	UpdatedAt int64     `json:"-" gorm:"autoUpdateTime"`
 }
 
+// MenuModifierGroup is a named set of choices (e.g. "Término", "Sin/Pedir")
+// attachable to menu items. Required groups force the waiter (or diner) to
+// pick between MinSelections..MaxSelections options before the line can be
+// ordered (0 max = unlimited).
+type MenuModifierGroup struct {
+	ID            string `json:"id" gorm:"primaryKey"`
+	Name          string `json:"name" gorm:"not null"`
+	Required      bool   `json:"required" gorm:"not null;default:false"`
+	MinSelections int    `json:"min_selections" gorm:"not null;default:1"`
+	MaxSelections int    `json:"max_selections" gorm:"not null;default:1"`
+	CreatedAt     int64  `json:"-" gorm:"autoCreateTime"`
+	UpdatedAt     int64  `json:"-" gorm:"autoUpdateTime"`
+}
+
+// TableName specifies the table name for MenuModifierGroup
+func (MenuModifierGroup) TableName() string {
+	return "menu_modifier_groups"
+}
+
+// MenuModifier is one choice inside a group ("Medio", "Sin cebolla").
+// Price is the per-line addition the server prices into the order — the
+// client never supplies modifier prices.
+type MenuModifier struct {
+	ID        string  `json:"id" gorm:"primaryKey"`
+	GroupID   string  `json:"group_id" gorm:"index;not null"`
+	Name      string  `json:"name" gorm:"not null"`
+	Price     float64 `json:"price"`
+	SortOrder int     `json:"-"`
+	CreatedAt int64   `json:"-" gorm:"autoCreateTime"`
+	UpdatedAt int64   `json:"-" gorm:"autoUpdateTime"`
+}
+
+// TableName specifies the table name for MenuModifier
+func (MenuModifier) TableName() string {
+	return "menu_modifiers"
+}
+
+// MenuItemModifierGroup attaches a modifier group to a menu item
+// (composite primary key; plain join, no extra columns in v1).
+type MenuItemModifierGroup struct {
+	MenuItemID string `json:"menu_item_id" gorm:"primaryKey;column:menu_item_id"`
+	GroupID    string `json:"group_id" gorm:"primaryKey;column:group_id"`
+}
+
+// TableName specifies the join table name
+func (MenuItemModifierGroup) TableName() string {
+	return "menu_item_modifier_groups"
+}
+
 // TableName specifies the table name for MenuItem
 func (MenuItem) TableName() string {
 	return "menu_items"
