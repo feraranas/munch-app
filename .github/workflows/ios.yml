@@ -1,0 +1,31 @@
+name: iOS
+
+# Waiter-POS app tests (Tuist + Swift Testing). macOS runners are billed per
+# minute on private repos, so this runs only when ios/** changes or on demand.
+
+on:
+  push:
+    branches: [main]
+    paths: ['ios/**', 'Makefile']
+  pull_request:
+    paths: ['ios/**', 'Makefile']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios-test:
+    name: iOS (Swift Testing, simulator)
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Tuist
+        run: brew install tuist
+      - name: Generate + test
+        working-directory: ios
+        run: |
+          tuist generate --no-open
+          xcodebuild test -project MunchPOS.xcodeproj -scheme MunchPOS-Dev \
+            -destination 'platform=iOS Simulator,name=iPhone 17' \
+            | tail -30
