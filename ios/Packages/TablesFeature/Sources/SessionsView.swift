@@ -1,14 +1,47 @@
 import SwiftUI
 import CoreKit
+import OfflineKit
+import OrderFeature
 import UIKit
 
 /// Waiter home: table sessions with live QR creation (phase 2).
 public struct SessionsView: View {
     @State private var viewModel: SessionsViewModel
     @State private var isShowingCreate = false
+    /// Table the waiter tapped to take an order (navigation destination).
+    @State private var orderTarget: OrderTarget?
 
-    public init(sessionsService: SessionsServicing) {
+    /// What the builder needs for a table tap. Injected from the app's
+    /// composition root — this view never constructs clients itself.
+    public struct OrderTarget: Hashable, Sendable {
+        public let sessionID: String
+        public let title: String
+
+        public init(sessionID: String, title: String) {
+            self.sessionID = sessionID
+            self.title = title
+        }
+    }
+
+    private let menuService: MenuServicing
+    private let menuCache: MenuDiskCache
+    private let orderQueue: OrderSendQueue
+    /// Clears the stored session and flips the root back to login
+    /// (invalid JWT, shift end, restaurant switch).
+    private let onSignOut: () -> Void
+
+    public init(
+        sessionsService: SessionsServicing,
+        menuService: MenuServicing,
+        menuCache: MenuDiskCache,
+        orderQueue: OrderSendQueue,
+        onSignOut: @escaping () -> Void
+    ) {
         _viewModel = State(initialValue: SessionsViewModel(sessionsService: sessionsService))
+        self.menuService = menuService
+        self.menuCache = menuCache
+        self.orderQueue = orderQueue
+        self.onSignOut = onSignOut
     }
 
     public var body: some View {
@@ -40,6 +73,13 @@ public struct SessionsView: View {
                         Image(systemName: "arrow.clockwise")
                     }
                 }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        onSignOut()
+                    } label: {
+                        Label("Sign out", systemImage: "person.crop.circle.badge.xmark")
+                    }
+                }
             }
             .refreshable { await viewModel.refresh() }
             .task { await viewModel.refresh() }
@@ -63,25 +103,45 @@ public struct SessionsView: View {
     private var sessionsList: some View {
         List {
             ForEach(viewModel.sessions, id: \.id) { session in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(session.tableNumber.map { "Table \($0)" } ?? "Table \(session.id.prefix(8))")
-                        .font(.headline)
-                    HStack(spacing: 8) {
-                        Text(session.id.prefix(8))
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                        if session.hasOrder {
-                            Label(
-                                session.order.map { String(format: "$%.2f", $0.total) } ?? "Active order",
-                                systemImage: "checklist"
-                            )
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                Button {
+                    orderTarget = OrderTarget(
+                        sessionID: session.id,
+                        title: session.tableNumber.map { "Table \($0)" } ?? "Table \(session.id.prefix(8))"
+                    )
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(session.tableNumber.map { "Table \($0)" } ?? "Table \(session.id.prefix(8))")
+                            .font(.headline)
+                        HStack(spacing: 8) {
+                            Text(session.id.prefix(8))
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                            if session.hasOrder {
+                                Label(
+                                    session.order.map { String(format: "$%.2f", $0.total) } ?? "Active order",
+                                    systemImage: "checklist"
+                                )
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            }
                         }
                     }
+                    .padding(.vertical, 2)
                 }
-                .padding(.vertical, 2)
             }
+        }
+        .listStyle(.plain)
+        .navigationDestination(item: $orderTarget) { target in
+            OrderBuilderView(
+                qrSessionID: target.sessionID,
+                tableTitle: target.title,
+                menuService: menuService,
+                cache: menuCache,
+                queue: orderQueue,
+                onOrderSent: {
+                    Task { await viewModel.refresh() }
+                }
+            )
         }
     }
 
@@ -146,6 +206,24 @@ struct PreviewSessions: SessionsServicing {
 }
 
 #Preview {
-    SessionsView(sessionsService: PreviewSessions())
+    SessionsView(
+        sessionsService: PreviewSessions(),
+        menuService: PreviewSessionsMenu(),
+        menuCache: MenuDiskCache(directory: URL(fileURLWithPath: NSTemporaryDirectory())),
+        orderQueue: OrderSendQueue(store: InMemoryOrderQueue(), sender: PreviewSessionsPOS()),
+        onSignOut: {}
+    )
 }
+struct PreviewSessionsMenu: MenuServicing {
+    func listItems() async throws -> [MenuItemDTO] {
+        [MenuItemDTO(id: "tacos_pastor", name: "Tacos al Pastor (3)", price: 12.99)]
+    }
+}
+
+struct PreviewSessionsPOS: POSOrderServicing {
+    func createOrder(qrId: String, items: [SelectedItemDTO], idempotencyKey: String) async throws -> POSOrderResponse {
+        POSOrderResponse(id: "o1", qrID: qrId, items: [], total: 12.99, status: "open", createdAt: 0)
+    }
+}
+
 #endif

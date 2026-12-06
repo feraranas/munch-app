@@ -101,13 +101,16 @@ func (app *App) initDB() error {
 	app.Logger.Info().Str("database_url", app.Config.DatabaseURL).Msg("Connected to database")
 
 	// Auto migrate the schema
-	if err := app.DB.AutoMigrate(&StaffUser{}, &QRSession{}, &Order{}, &Payment{}, &PaymentItemReservation{}, &ItemClaim{}, &MenuItem{}); err != nil {
+	if err := app.DB.AutoMigrate(&StaffUser{}, &QRSession{}, &Order{}, &Payment{}, &PaymentItemReservation{}, &ItemClaim{}, &MenuItem{}, &MenuModifierGroup{}, &MenuModifier{}, &MenuItemModifierGroup{}); err != nil {
 		return err
 	}
 
 	// Seed default catalog when menu_items is empty (sqlite + existing postgres volumes)
 	if err := seedMenuItems(app.DB); err != nil {
 		return fmt.Errorf("seed menu items: %w", err)
+	}
+	if err := seedModifierGroups(app.DB); err != nil {
+		return fmt.Errorf("seed modifier groups: %w", err)
 	}
 	return nil
 }
@@ -161,6 +164,11 @@ func (app *App) initRouter() {
 		protected.POST("/menu/items", app.createMenuItemHandler)
 		protected.PUT("/menu/items/:id", app.updateMenuItemHandler)
 		protected.DELETE("/menu/items/:id", app.archiveMenuItemHandler)
+		// A1: modifier groups (forced choices, kitchen notes' structured half)
+		protected.GET("/menu/modifier-groups", app.listModifierGroupsHandler)
+		protected.POST("/menu/modifier-groups", app.createModifierGroupHandler)
+		protected.PUT("/menu/modifier-groups/:id", app.updateModifierGroupHandler)
+		protected.DELETE("/menu/modifier-groups/:id", app.deleteModifierGroupHandler)
 	}
 
 	// Websocket routes

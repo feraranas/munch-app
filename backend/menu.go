@@ -98,6 +98,47 @@ func seedMenuItems(db *gorm.DB) error {
 	return nil
 }
 
+// seedModifierGroups seeds demonstrative modifier groups once: a forced
+// "Término" on the chicken burrito and an optional "Sin/Pedir" on pastor
+// tacos. Idempotent: skips when groups exist (ops own them afterwards).
+func seedModifierGroups(db *gorm.DB) error {
+	var count int64
+	if err := db.Model(&MenuModifierGroup{}).Count(&count).Error; err != nil {
+		return fmt.Errorf("count modifier groups: %w", err)
+	}
+	if count > 0 {
+		return nil
+	}
+	if _, err := createModifierGroup(db, "termino", MenuModifierGroupInput{
+		Name:          "Término",
+		Required:      true,
+		MinSelections: 1,
+		MaxSelections: 1,
+		Modifiers: []MenuModifierInput{
+			{Name: "Medio", Price: 0},
+			{Name: "Bien hecha", Price: 0},
+		},
+		Items: []string{"burrito_pollo"},
+	}); err != nil {
+		return fmt.Errorf("seed termino group: %w", err)
+	}
+	if _, err := createModifierGroup(db, "sin_pedir_pastor", MenuModifierGroupInput{
+		Name:          "Sin / Pedir",
+		Required:      false,
+		MinSelections: 0,
+		MaxSelections: 3,
+		Modifiers: []MenuModifierInput{
+			{Name: "Sin cebolla", Price: 0},
+			{Name: "Sin cilantro", Price: 0},
+			{Name: "Extra piña", Price: 1.50},
+		},
+		Items: []string{"tacos_pastor"},
+	}); err != nil {
+		return fmt.Errorf("seed sin/pedir group: %w", err)
+	}
+	return nil
+}
+
 func listMenuItems(db *gorm.DB) ([]MenuItem, error) {
 	return listAllMenuItems(db)
 }

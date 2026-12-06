@@ -1,4 +1,15 @@
-version: '3.8'
+# Production compose.
+#
+# Requires an .env next to this file (never committed) with at least:
+#   JWT_SECRET=<strong random, e.g. openssl rand -hex 32>
+#   STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET   (real keys; omit -> mock payments)
+#   POSTGRES_PASSWORD=<strong random>
+#   RUNTIME_API_URL / RUNTIME_WS_URL / RUNTIME_FRONTEND_URL
+#     (the public origins diners' phones will use — e.g. https://api.<domain>.
+#     Plain-HTTP origins will NOT work for QR camera scans.)
+#
+# The frontend image is build-agnostic: RUNTIME_* values are injected at
+# container start via /env.js (frontend/docker/90-runtime-env.sh).
 
 services:
   frontend:
@@ -9,9 +20,14 @@ services:
     ports:
       - "80:80"
     environment:
-      - REACT_APP_API_URL=http://localhost:8080
-    # Remove volume mounts for production
-    volumes: []
+      - RUNTIME_API_URL=${RUNTIME_API_URL:-http://localhost:8080}
+      - RUNTIME_WS_URL=${RUNTIME_WS_URL:-ws://localhost:8080}
+      - RUNTIME_FRONTEND_URL=${RUNTIME_FRONTEND_URL:-http://localhost}
+      - RUNTIME_STRIPE_PUBLISHABLE_KEY=${STRIPE_PUBLISHABLE_KEY:-}
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
 
   backend:
     build:
@@ -22,5 +38,39 @@ services:
       - "8080:8080"
     environment:
       - GIN_MODE=release
-    # Remove volume mounts for production
-    volumes: []
+      - DATABASE_TYPE=postgres
+      - DATABASE_URL=postgres://munch_user:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/munch_prod?sslmode=disable
+      - JWT_SECRET=${JWT_SECRET:?set JWT_SECRET in .env}
+      - FRONTEND_URL=${RUNTIME_FRONTEND_URL:-http://localhost}
+      - API_URL=${RUNTIME_API_URL:-http://localhost:8080}
+      - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY:-}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    restart: unless-stopped
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_DB=munch_prod
+      - POSTGRES_USER=munch_user
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U munch_user -d munch_prod"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    # Not published: reachable only on the compose network.
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
